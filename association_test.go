@@ -7305,6 +7305,116 @@ func TestTLR_PopPendingDataChunksToSend_RespectsBurstBudget_FirstRTT_OnePacketPe
 	assert.Equal(t, int64(0), budget)
 }
 
+type failingPopStreamScheduler struct {
+	chunk    StreamSchedulerChunk
+	popCalls int
+}
+
+func (s *failingPopStreamScheduler) Reset() {
+	s.chunk = nil
+}
+
+func (s *failingPopStreamScheduler) Push(chunk StreamSchedulerChunk) {
+	s.chunk = chunk
+}
+
+func (s *failingPopStreamScheduler) Peek() StreamSchedulerChunk {
+	return s.chunk
+}
+
+func (s *failingPopStreamScheduler) Pop(StreamSchedulerChunk) error {
+	s.popCalls++
+
+	return ErrUnexpectedQState
+}
+
+func TestPopPendingDataChunksToSend_DoesNotSendAfterDataPopFailure(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	scheduler := &failingPopStreamScheduler{}
+	assoc.pendingQueue = newPendingQueue(func() InterleavingStreamScheduler {
+		return scheduler
+	})
+	require.NoError(t, assoc.pendingQueue.setInterleaving(true))
+	assoc.setCWND(assoc.MTU())
+	assoc.setRWND(assoc.MTU())
+	assoc.tlrActive = true
+
+	pending := mkChunk(0, time.Time{})
+	pending.tsn = 0
+	pending.nSent = 0
+	assoc.pendingQueue.push(pending)
+	nextTSN := assoc.myNextTSN
+	initialRWND := assoc.RWND()
+	budget := int64(assoc.MTU()) * tlrUnitsPerMTU
+	initialBudget := budget
+	consumed := false
+
+	chunks, streamsToReset := assoc.popPendingDataChunksToSend(&budget, &consumed)
+
+	assert.Empty(t, chunks)
+	assert.Empty(t, streamsToReset)
+	assert.Equal(t, 1, assoc.pendingQueue.size(), "failed pop must leave the pending chunk in place")
+	assert.Zero(t, assoc.inflightQueue.size(), "failed pop must not send DATA")
+	assert.Equal(t, nextTSN, assoc.myNextTSN, "failed pop must not consume a TSN")
+	assert.Equal(t, initialRWND, assoc.RWND(), "failed pop must not consume receiver window")
+	assert.Zero(t, pending.nSent)
+	assert.Equal(t, 1, scheduler.popCalls, "a failed pop must suppress a zero-window probe retry")
+	assert.Equal(t, initialBudget, budget, "failed pop must restore burst budget")
+	assert.False(t, consumed, "failed pop must restore burst consumption state")
+}
+
+func TestPopPendingDataChunksToSend_RestoresBudgetAfterProbePopFailure(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	scheduler := &failingPopStreamScheduler{}
+	assoc.pendingQueue = newPendingQueue(func() InterleavingStreamScheduler {
+		return scheduler
+	})
+	require.NoError(t, assoc.pendingQueue.setInterleaving(true))
+	assoc.setCWND(assoc.MTU())
+	assoc.setRWND(0)
+	assoc.tlrActive = true
+
+	pending := mkChunk(0, time.Time{})
+	pending.tsn = 0
+	pending.nSent = 0
+	assoc.pendingQueue.push(pending)
+	budget := int64(assoc.MTU()) * tlrUnitsPerMTU
+	initialBudget := budget
+	consumed := false
+
+	chunks, streamsToReset := assoc.popPendingDataChunksToSend(&budget, &consumed)
+
+	assert.Empty(t, chunks)
+	assert.Empty(t, streamsToReset)
+	assert.Equal(t, 1, assoc.pendingQueue.size(), "failed probe pop must leave the chunk pending")
+	assert.Zero(t, assoc.inflightQueue.size())
+	assert.Equal(t, 1, scheduler.popCalls)
+	assert.Equal(t, initialBudget, budget, "failed probe pop must restore burst budget")
+	assert.False(t, consumed, "failed probe pop must restore burst consumption state")
+}
+
+func TestPopPendingDataChunksToSend_DoesNotResetAfterMarkerPopFailure(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	scheduler := &failingPopStreamScheduler{}
+	assoc.pendingQueue = newPendingQueue(func() InterleavingStreamScheduler {
+		return scheduler
+	})
+	require.NoError(t, assoc.pendingQueue.setInterleaving(true))
+
+	resetMarker := &chunkPayloadData{
+		streamIdentifier:  1,
+		beginningFragment: true,
+		endingFragment:    true,
+	}
+	assoc.pendingQueue.push(resetMarker)
+
+	chunks, streamsToReset := assoc.popPendingDataChunksToSend(nil, nil)
+
+	assert.Empty(t, chunks)
+	assert.Empty(t, streamsToReset, "failed pop must not initiate a stream reset")
+	assert.Equal(t, 1, assoc.pendingQueue.size())
+}
+
 func TestTLR_GetDataPacketsToRetransmit_RespectsBurstBudget_LaterRTT(t *testing.T) {
 	assoc, peer := newTLRAssociationForTest(t)
 	defer shutdownTLRAssociationForTest(assoc, peer)
