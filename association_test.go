@@ -1116,6 +1116,7 @@ func TestAssociationShutdownProcessesCumulativeTSNAck(t *testing.T) {
 
 func TestAssociationShutdownRejectsBufferedAmountLowWrite(t *testing.T) {
 	assoc := createTestAssociation(t, Config{})
+	t.Cleanup(assoc.closeBufferedAmountLowCallbacks)
 	assoc.cumulativeTSNAckPoint = 99
 	assoc.advancedPeerTSNAckPoint = 99
 	assoc.setState(established)
@@ -1124,14 +1125,15 @@ func TestAssociationShutdownRejectsBufferedAmountLowWrite(t *testing.T) {
 	require.NotNil(t, stream)
 	stream.bufferedAmount = 1
 
-	callbackCalled := false
-	callbackN := 0
-	var callbackErr error
-	var callbackState uint32
+	type callbackResult struct {
+		n     int
+		err   error
+		state uint32
+	}
+	callbackResultCh := make(chan callbackResult, 1)
 	stream.OnBufferedAmountLow(func() {
-		callbackCalled = true
-		callbackState = assoc.getState()
-		callbackN, callbackErr = stream.WriteSCTP([]byte("must be rejected"), PayloadTypeWebRTCBinary)
+		n, err := stream.WriteSCTP([]byte("must be rejected"), PayloadTypeWebRTCBinary)
+		callbackResultCh <- callbackResult{n: n, err: err, state: assoc.getState()}
 	})
 
 	assoc.inflightQueue.pushNoCheck(mkChunk(100, time.Now()))
@@ -1141,15 +1143,142 @@ func TestAssociationShutdownRejectsBufferedAmountLowWrite(t *testing.T) {
 	assoc.lock.Unlock()
 
 	require.NoError(t, err)
-	require.True(t, callbackCalled)
-	assert.Equal(t, shutdownReceived, callbackState)
-	assert.Zero(t, callbackN)
-	assert.ErrorIs(t, callbackErr, ErrPayloadDataStateNotExist)
+	var callback callbackResult
+	select {
+	case callback = <-callbackResultCh:
+	case <-time.After(time.Second):
+		require.FailNow(t, "buffered amount low callback was not called")
+	}
+	assert.Equal(t, shutdownAckSent, callback.state)
+	assert.Zero(t, callback.n)
+	assert.ErrorIs(t, callback.err, ErrPayloadDataStateNotExist)
 	assert.Zero(t, stream.BufferedAmount())
 	assert.Zero(t, assoc.inflightQueue.size())
 	assert.Zero(t, assoc.pendingQueue.size())
 	assert.Equal(t, shutdownAckSent, assoc.getState())
 	assert.True(t, assoc.willSendShutdownAck)
+}
+
+func TestAssociationBufferedAmountLowCallbacksAreSerialized(t *testing.T) {
+	assoc := createTestAssociation(t, Config{})
+	firstStream := assoc.createStream(1, false)
+	secondStream := assoc.createStream(2, false)
+	thirdStream := assoc.createStream(3, false)
+	for _, stream := range []*Stream{firstStream, secondStream, thirdStream} {
+		stream.bufferedAmount = 1
+	}
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	secondStarted := make(chan struct{})
+	thirdStarted := make(chan struct{}, 1)
+	firstStream.OnBufferedAmountLow(func() {
+		close(firstStarted)
+		<-releaseFirst
+	})
+	secondStream.OnBufferedAmountLow(func() {
+		close(secondStarted)
+	})
+	thirdStream.OnBufferedAmountLow(func() {
+		thirdStarted <- struct{}{}
+	})
+
+	assoc.releaseStreamBuffer(firstStream, 1)
+	requireChannelSignal(t, firstStarted, "first callback was not called")
+
+	assoc.releaseStreamBuffer(secondStream, 1)
+	assoc.closeBufferedAmountLowCallbacks()
+	assoc.releaseStreamBuffer(thirdStream, 1)
+
+	requireNoChannelSignal(t, secondStarted, 20*time.Millisecond, "callbacks ran concurrently")
+
+	close(releaseFirst)
+	requireChannelSignal(t, secondStarted, "queued callback was not drained")
+	assoc.bufferedAmountLowCallbacks.wait()
+	requireNoChannelSignal(t, thirdStarted, 0, "callback submitted after close was called")
+}
+
+func TestAssociationBufferedAmountLowCallbacksAreCoalescedPerStream(t *testing.T) {
+	assoc := createTestAssociation(t, Config{})
+	blockingStream := assoc.createStream(1, false)
+	queuedStream := assoc.createStream(2, false)
+
+	blockingStarted := make(chan struct{})
+	releaseBlocking := make(chan struct{})
+	queuedCallbacks := make(chan int, 2)
+	assoc.bufferedAmountLowCallbacks.dispatch(blockingStream, func() {
+		close(blockingStarted)
+		<-releaseBlocking
+	})
+	requireChannelSignal(t, blockingStarted, "blocking callback was not called")
+
+	assoc.bufferedAmountLowCallbacks.dispatch(queuedStream, func() {
+		queuedCallbacks <- 1
+	})
+	assoc.bufferedAmountLowCallbacks.dispatch(queuedStream, func() {
+		queuedCallbacks <- 2
+	})
+	close(releaseBlocking)
+
+	select {
+	case callback := <-queuedCallbacks:
+		assert.Equal(t, 1, callback)
+	case <-time.After(time.Second):
+		require.FailNow(t, "queued callback was not called")
+	}
+	select {
+	case <-queuedCallbacks:
+		require.FailNow(t, "duplicate callback was not coalesced")
+	case <-time.After(20 * time.Millisecond):
+	}
+}
+
+func TestAssociationBufferedAmountLowCallbackCanFireAgain(t *testing.T) {
+	assoc := createTestAssociation(t, Config{})
+	stream := assoc.createStream(1, false)
+	stream.SetBufferedAmountLowThreshold(1)
+	callbacks := make(chan struct{}, 2)
+	stream.OnBufferedAmountLow(func() {
+		callbacks <- struct{}{}
+	})
+
+	for range 2 {
+		stream.lock.Lock()
+		stream.bufferedAmount = 2
+		stream.lock.Unlock()
+		assoc.releaseStreamBuffer(stream, 1)
+		requireChannelSignal(t, callbacks, "callback was not called after a new threshold crossing")
+	}
+}
+
+func requireChannelSignal(t *testing.T, signal <-chan struct{}, message string) {
+	t.Helper()
+
+	select {
+	case <-signal:
+	case <-time.After(time.Second):
+		require.FailNow(t, message)
+	}
+}
+
+func requireNoChannelSignal(t *testing.T, signal <-chan struct{}, timeout time.Duration, message string) {
+	t.Helper()
+
+	if timeout == 0 {
+		select {
+		case <-signal:
+			require.FailNow(t, message)
+		default:
+		}
+
+		return
+	}
+
+	select {
+	case <-signal:
+		require.FailNow(t, message)
+	case <-time.After(timeout):
+	}
 }
 
 func TestAssociationShutdownUnblocksPendingWrites(t *testing.T) {
@@ -2378,7 +2507,7 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 		assert.NoError(t, err, "failed to establish session pair")
 
 		// When we set the reliability value to 0 [times], then it will cause
-		// the chunk to be abandoned immediately after the first transmission.
+		// the chunk to be abandoned when its first retransmission is attempted.
 		s0.SetReliabilityParams(false, ReliabilityTypeRexmit, 0)
 		s1.SetReliabilityParams(false, ReliabilityTypeRexmit, 0) // doesn't matter
 
@@ -2812,6 +2941,10 @@ func createTestAssociationWithOptions(t *testing.T, cfg Config, opts ...Associat
 
 	a, err := createServerAssociation(serverOpts...)
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		a.closeBufferedAmountLowCallbacks()
+		a.bufferedAmountLowCallbacks.wait()
+	})
 
 	return a
 }

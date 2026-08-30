@@ -502,8 +502,13 @@ func (s *Stream) SetBufferedAmountLowThreshold(th uint64) {
 	s.bufferedAmountLow = th
 }
 
-// OnBufferedAmountLow sets the callback handler which would be called when the number of
-// bytes of outgoing data buffered is lower than the threshold.
+// OnBufferedAmountLow sets the callback handler invoked when the number of
+// buffered outgoing bytes becomes lower than or equal to the threshold.
+// Callbacks run asynchronously, are serialized within an association, and do
+// not run on its readLoop or writeLoop. Because streams share one dispatcher, a
+// slow callback delays callbacks for other streams. A callback queued before
+// association shutdown may finish after Association.Close returns. Threshold
+// crossings observed after callback shutdown begins are discarded.
 func (s *Stream) OnBufferedAmountLow(f func()) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -511,21 +516,23 @@ func (s *Stream) OnBufferedAmountLow(f func()) {
 	s.onBufferedAmountLow = f
 }
 
-// This method is called by association's readLoop (go-)routine to notify this stream
-// of the specified amount of outgoing data has been delivered to the peer.
-func (s *Stream) onBufferReleased(nBytesReleased int) {
+// releaseBuffer updates the buffered amount and returns the callback for a
+// threshold crossing. The association dispatches the callback separately so
+// protocol loops do not run user code.
+func (s *Stream) releaseBuffer(nBytesReleased int) func() {
 	if nBytesReleased <= 0 {
-		return
+		return nil
 	}
 
 	s.lock.Lock()
+	defer s.lock.Unlock()
 
 	fromAmount := s.bufferedAmount
 
 	if s.bufferedAmount < uint64(nBytesReleased) {
 		s.bufferedAmount = 0
 		s.log.Errorf("[%s] released buffer size %d should be <= %d",
-			s.name, nBytesReleased, s.bufferedAmount)
+			s.name, nBytesReleased, fromAmount)
 	} else {
 		s.bufferedAmount -= uint64(nBytesReleased)
 	}
@@ -533,14 +540,10 @@ func (s *Stream) onBufferReleased(nBytesReleased int) {
 	s.log.Tracef("[%s] bufferedAmount = %d", s.name, s.bufferedAmount)
 
 	if s.onBufferedAmountLow != nil && fromAmount > s.bufferedAmountLow && s.bufferedAmount <= s.bufferedAmountLow {
-		f := s.onBufferedAmountLow
-		s.lock.Unlock()
-		f()
-
-		return
+		return s.onBufferedAmountLow
 	}
 
-	s.lock.Unlock()
+	return nil
 }
 
 func (s *Stream) getNumBytesInReassemblyQueue() int {
