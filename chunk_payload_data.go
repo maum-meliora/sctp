@@ -320,15 +320,6 @@ func (p *chunkPayloadData) markAbandoned() {
 	p._abandoned = true
 }
 
-func (p *chunkPayloadData) setAbandoned(abandoned bool) {
-	if p.head != nil {
-		p.head._abandoned = abandoned
-
-		return
-	}
-	p._abandoned = abandoned
-}
-
 func (p *chunkPayloadData) setAllInflight() {
 	if p.endingFragment {
 		if p.head != nil {

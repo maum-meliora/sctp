@@ -74,6 +74,7 @@ type Stream struct {
 	unordered           bool
 	reliabilityType     byte
 	reliabilityValue    uint32
+	registered          bool
 	bufferedAmount      uint64
 	bufferedAmountLow   uint64
 	onBufferedAmountLow func()
@@ -95,7 +96,11 @@ func (s *Stream) SetDefaultPayloadType(defaultPayloadType PayloadProtocolIdentif
 	atomic.StoreUint32((*uint32)(&s.defaultPayloadType), uint32(defaultPayloadType))
 }
 
-// SetReliabilityParams sets reliability parameters for this stream.
+// SetReliabilityParams controls whether messages may be delivered out of order
+// and when the sender may stop retrying them. ReliabilityTypeRexmit limits the
+// number of retransmissions, while ReliabilityTypeTimed limits their lifetime in
+// milliseconds. Timed reliability is evaluated per fragment, so fragments of
+// one user message may expire at different times.
 func (s *Stream) SetReliabilityParams(unordered bool, relType byte, relVal uint32) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -103,14 +108,55 @@ func (s *Stream) SetReliabilityParams(unordered bool, relType byte, relVal uint3
 	s.setReliabilityParams(unordered, relType, relVal)
 }
 
-// setReliabilityParams sets reliability parameters for this stream.
-// The caller should hold the lock.
+// setReliabilityParams updates the stream delivery policy and the association's
+// counts of streams using limited retransmissions. The caller should hold the
+// stream lock.
 func (s *Stream) setReliabilityParams(unordered bool, relType byte, relVal uint32) {
 	s.log.Debugf("[%s] reliability params: ordered=%v type=%d value=%d",
 		s.name, !unordered, relType, relVal)
 	s.unordered = unordered
+	wasRexmit := s.registered && s.reliabilityType == ReliabilityTypeRexmit
+	wasZeroRexmit := wasRexmit && s.reliabilityValue == 0
 	s.reliabilityType = relType
 	s.reliabilityValue = relVal
+	isRexmit := s.registered && s.reliabilityType == ReliabilityTypeRexmit
+	isZeroRexmit := isRexmit && s.reliabilityValue == 0
+	updateStreamCount(&s.association.rexmitStreamCount, wasRexmit, isRexmit)
+	updateStreamCount(&s.association.zeroRexmitStreamCount, wasZeroRexmit, isZeroRexmit)
+}
+
+func (s *Stream) setRegistered(registered bool) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	s.setRegisteredLocked(registered)
+}
+
+// setRegisteredLocked updates the association's retransmit-policy counts.
+// The caller should hold the stream lock.
+func (s *Stream) setRegisteredLocked(registered bool) {
+	if s.registered == registered {
+		return
+	}
+	wasRexmit := s.registered && s.reliabilityType == ReliabilityTypeRexmit
+	wasZeroRexmit := wasRexmit && s.reliabilityValue == 0
+	isRexmit := registered && s.reliabilityType == ReliabilityTypeRexmit
+	isZeroRexmit := isRexmit && s.reliabilityValue == 0
+	updateStreamCount(&s.association.rexmitStreamCount, wasRexmit, isRexmit)
+	updateStreamCount(&s.association.zeroRexmitStreamCount, wasZeroRexmit, isZeroRexmit)
+	s.registered = registered
+}
+
+func updateStreamCount(count *atomic.Int64, wasCounted, isCounted bool) {
+	if wasCounted == isCounted {
+		return
+	}
+	if isCounted {
+		count.Add(1)
+
+		return
+	}
+	count.Add(-1)
 }
 
 // Read reads a packet of len(p) bytes, dropping the Payload Protocol Identifier.
