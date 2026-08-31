@@ -74,6 +74,7 @@ type Stream struct {
 	unordered           bool
 	reliabilityType     byte
 	reliabilityValue    uint32
+	registered          bool
 	bufferedAmount      uint64
 	bufferedAmountLow   uint64
 	onBufferedAmountLow func()
@@ -95,7 +96,11 @@ func (s *Stream) SetDefaultPayloadType(defaultPayloadType PayloadProtocolIdentif
 	atomic.StoreUint32((*uint32)(&s.defaultPayloadType), uint32(defaultPayloadType))
 }
 
-// SetReliabilityParams sets reliability parameters for this stream.
+// SetReliabilityParams controls whether messages may be delivered out of order
+// and when the sender may stop retrying them. ReliabilityTypeRexmit limits the
+// number of retransmissions, while ReliabilityTypeTimed limits their lifetime in
+// milliseconds. Timed reliability is evaluated per fragment, so fragments of
+// one user message may expire at different times.
 func (s *Stream) SetReliabilityParams(unordered bool, relType byte, relVal uint32) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -103,14 +108,55 @@ func (s *Stream) SetReliabilityParams(unordered bool, relType byte, relVal uint3
 	s.setReliabilityParams(unordered, relType, relVal)
 }
 
-// setReliabilityParams sets reliability parameters for this stream.
-// The caller should hold the lock.
+// setReliabilityParams updates the stream delivery policy and the association's
+// counts of streams using limited retransmissions. The caller should hold the
+// stream lock.
 func (s *Stream) setReliabilityParams(unordered bool, relType byte, relVal uint32) {
 	s.log.Debugf("[%s] reliability params: ordered=%v type=%d value=%d",
 		s.name, !unordered, relType, relVal)
 	s.unordered = unordered
+	wasRexmit := s.registered && s.reliabilityType == ReliabilityTypeRexmit
+	wasZeroRexmit := wasRexmit && s.reliabilityValue == 0
 	s.reliabilityType = relType
 	s.reliabilityValue = relVal
+	isRexmit := s.registered && s.reliabilityType == ReliabilityTypeRexmit
+	isZeroRexmit := isRexmit && s.reliabilityValue == 0
+	updateStreamCount(&s.association.rexmitStreamCount, wasRexmit, isRexmit)
+	updateStreamCount(&s.association.zeroRexmitStreamCount, wasZeroRexmit, isZeroRexmit)
+}
+
+func (s *Stream) setRegistered(registered bool) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	s.setRegisteredLocked(registered)
+}
+
+// setRegisteredLocked updates the association's retransmit-policy counts.
+// The caller should hold the stream lock.
+func (s *Stream) setRegisteredLocked(registered bool) {
+	if s.registered == registered {
+		return
+	}
+	wasRexmit := s.registered && s.reliabilityType == ReliabilityTypeRexmit
+	wasZeroRexmit := wasRexmit && s.reliabilityValue == 0
+	isRexmit := registered && s.reliabilityType == ReliabilityTypeRexmit
+	isZeroRexmit := isRexmit && s.reliabilityValue == 0
+	updateStreamCount(&s.association.rexmitStreamCount, wasRexmit, isRexmit)
+	updateStreamCount(&s.association.zeroRexmitStreamCount, wasZeroRexmit, isZeroRexmit)
+	s.registered = registered
+}
+
+func updateStreamCount(count *atomic.Int64, wasCounted, isCounted bool) {
+	if wasCounted == isCounted {
+		return
+	}
+	if isCounted {
+		count.Add(1)
+
+		return
+	}
+	count.Add(-1)
 }
 
 // Read reads a packet of len(p) bytes, dropping the Payload Protocol Identifier.
@@ -502,8 +548,13 @@ func (s *Stream) SetBufferedAmountLowThreshold(th uint64) {
 	s.bufferedAmountLow = th
 }
 
-// OnBufferedAmountLow sets the callback handler which would be called when the number of
-// bytes of outgoing data buffered is lower than the threshold.
+// OnBufferedAmountLow sets the callback handler invoked when the number of
+// buffered outgoing bytes becomes lower than or equal to the threshold.
+// Callbacks run asynchronously, are serialized within an association, and do
+// not run on its readLoop or writeLoop. Because streams share one dispatcher, a
+// slow callback delays callbacks for other streams. A callback queued before
+// association shutdown may finish after Association.Close returns. Threshold
+// crossings observed after callback shutdown begins are discarded.
 func (s *Stream) OnBufferedAmountLow(f func()) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -511,21 +562,23 @@ func (s *Stream) OnBufferedAmountLow(f func()) {
 	s.onBufferedAmountLow = f
 }
 
-// This method is called by association's readLoop (go-)routine to notify this stream
-// of the specified amount of outgoing data has been delivered to the peer.
-func (s *Stream) onBufferReleased(nBytesReleased int) {
+// releaseBuffer updates the buffered amount and returns the callback for a
+// threshold crossing. The association dispatches the callback separately so
+// protocol loops do not run user code.
+func (s *Stream) releaseBuffer(nBytesReleased int) func() {
 	if nBytesReleased <= 0 {
-		return
+		return nil
 	}
 
 	s.lock.Lock()
+	defer s.lock.Unlock()
 
 	fromAmount := s.bufferedAmount
 
 	if s.bufferedAmount < uint64(nBytesReleased) {
 		s.bufferedAmount = 0
 		s.log.Errorf("[%s] released buffer size %d should be <= %d",
-			s.name, nBytesReleased, s.bufferedAmount)
+			s.name, nBytesReleased, fromAmount)
 	} else {
 		s.bufferedAmount -= uint64(nBytesReleased)
 	}
@@ -533,14 +586,10 @@ func (s *Stream) onBufferReleased(nBytesReleased int) {
 	s.log.Tracef("[%s] bufferedAmount = %d", s.name, s.bufferedAmount)
 
 	if s.onBufferedAmountLow != nil && fromAmount > s.bufferedAmountLow && s.bufferedAmount <= s.bufferedAmountLow {
-		f := s.onBufferedAmountLow
-		s.lock.Unlock()
-		f()
-
-		return
+		return s.onBufferedAmountLow
 	}
 
-	s.lock.Unlock()
+	return nil
 }
 
 func (s *Stream) getNumBytesInReassemblyQueue() int {

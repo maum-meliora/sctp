@@ -316,6 +316,87 @@ func TestPendingQueue(t *testing.T) {
 	})
 }
 
+func TestPendingQueueDiscardMessage(t *testing.T) {
+	t.Run("releases bytes once and lazily removes fragments", func(t *testing.T) {
+		pq := newPendingQueue(nil)
+		head := makeDataChunk(0, false, fragBegin)
+		middle := makeDataChunk(1, false, fragMiddle)
+		middle.head = head
+		end := makeDataChunk(2, false, fragEnd)
+		end.head = head
+		next := makeDataChunk(3, false, noFragment)
+
+		pq.push(head)
+		pq.push(middle)
+		pq.push(end)
+		pq.push(next)
+		assert.NoError(t, pq.pop(pq.peek()), "head should move out of the pending queue")
+
+		nBytesDiscarded := pq.discardMessage(head)
+		assert.Equal(t, 20, nBytesDiscarded)
+		assert.Equal(t, 10, pq.getNumBytes(), "only the next message should remain buffered")
+		assert.Equal(t, 3, pq.size(), "discarded fragments remain until the scheduler selects them")
+		assert.Equal(t, 1, pq.activeSize(), "discarded fragments are not active DATA")
+		assert.Same(t, middle, head.pendingMessageFirst)
+		assert.Same(t, end, head.pendingMessageLast)
+		assert.Zero(t, pq.discardMessage(head), "discarding the same message must be idempotent")
+
+		for _, expected := range []*chunkPayloadData{middle, end, next} {
+			chunkPayload := pq.peek()
+			assert.Same(t, expected, chunkPayload)
+			assert.NoError(t, pq.pop(chunkPayload))
+		}
+
+		assert.Empty(t, middle.userData, "discarded payload should be released when lazily removed")
+		assert.Empty(t, end.userData, "discarded payload should be released when lazily removed")
+		assert.Zero(t, pq.getNumBytes(), "lazy removal must not subtract discarded bytes twice")
+		assert.Zero(t, pq.size())
+		assert.Zero(t, pq.activeSize())
+		assert.Nil(t, head.pendingMessageFirst)
+		assert.Nil(t, head.pendingMessageLast)
+	})
+
+	t.Run("works with a custom interleaving scheduler", func(t *testing.T) {
+		scheduler := &lifoStreamScheduler{}
+		pq := newPendingQueue(func() InterleavingStreamScheduler {
+			return scheduler
+		})
+		assert.NoError(t, pq.setInterleaving(true))
+
+		head := makeDataChunk(0, false, fragBegin)
+		head.streamIdentifier = 1
+		middle := makeDataChunk(1, false, fragMiddle)
+		middle.streamIdentifier = 1
+		middle.head = head
+		end := makeDataChunk(2, false, fragEnd)
+		end.streamIdentifier = 1
+		end.head = head
+		next := makeStreamDataChunk(3, 2)
+
+		// LIFO order makes head the first selected chunk and then exposes the
+		// abandoned fragments for lazy removal before the unrelated message.
+		pq.push(next)
+		pq.push(end)
+		pq.push(middle)
+		pq.push(head)
+		assert.Same(t, head, pq.peek())
+		assert.NoError(t, pq.pop(head))
+
+		assert.Equal(t, 20, pq.discardMessage(head))
+		for _, expected := range []*chunkPayloadData{middle, end, next} {
+			chunkPayload := pq.peek()
+			assert.Same(t, expected, chunkPayload)
+			assert.NoError(t, pq.pop(chunkPayload))
+		}
+
+		assert.Zero(t, pq.getNumBytes())
+		assert.Zero(t, pq.size())
+		assert.Zero(t, pq.activeSize())
+		assert.Nil(t, head.pendingMessageFirst)
+		assert.Nil(t, head.pendingMessageLast)
+	})
+}
+
 func TestRoundRobinPendingQueuePolicy(t *testing.T) {
 	t.Run("round robin across streams", func(t *testing.T) {
 		pq := newRoundRobinPendingQueuePolicy()

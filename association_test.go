@@ -444,6 +444,65 @@ func flushBuffers(br *test.Bridge, a0, a1 *Association) {
 	}
 }
 
+// bridgePacketProbe inspects the packets one side pushes into the bridge: it
+// counts FORWARD TSN chunks and drops the first maxTargetTSNDrops transmissions
+// (original and retransmissions alike) of the first user DATA chunk it sees.
+//
+// targetTSN/hasTarget are only touched inside the filter callback, which the
+// bridge serializes under its own lock; the counters are atomic because the
+// test goroutine reads them while the association's writer keeps pushing.
+type bridgePacketProbe struct {
+	forwardTSNs       atomic.Uint64
+	targetTSNDrops    atomic.Uint64
+	unmarshalFailures atomic.Uint64
+	maxTargetTSNDrops uint64
+	targetTSN         uint32
+	hasTarget         bool
+}
+
+func installBridgePacketProbe(br *test.Bridge, fromID int, maxTargetTSNDrops uint64) *bridgePacketProbe {
+	probe := &bridgePacketProbe{maxTargetTSNDrops: maxTargetTSNDrops}
+	br.Filter(fromID, probe.keepPacket)
+
+	return probe
+}
+
+// installBridgePacketCounter is a bridgePacketProbe that only counts and never drops.
+func installBridgePacketCounter(br *test.Bridge, fromID int) *bridgePacketProbe {
+	return installBridgePacketProbe(br, fromID, 0)
+}
+
+func (p *bridgePacketProbe) keepPacket(raw []byte) bool {
+	pkt := &packet{}
+	if err := pkt.unmarshal(false, raw); err != nil {
+		p.unmarshalFailures.Add(1)
+
+		return true
+	}
+
+	keep := true
+	for _, c := range pkt.chunks {
+		switch chunk := c.(type) {
+		case *chunkForwardTSN, *chunkIForwardTSN:
+			p.forwardTSNs.Add(1)
+		case *chunkPayloadData:
+			if chunk.payloadType == PayloadTypeWebRTCDCEP {
+				continue
+			}
+			if !p.hasTarget {
+				p.targetTSN = chunk.tsn
+				p.hasTarget = true
+			}
+			if chunk.tsn == p.targetTSN && p.targetTSNDrops.Load() < p.maxTargetTSNDrops {
+				p.targetTSNDrops.Add(1)
+				keep = false
+			}
+		}
+	}
+
+	return keep
+}
+
 func establishSessionPair(br *test.Bridge, a0, a1 *Association, si uint16) (*Stream, *Stream, error) {
 	helloMsg := "Hello" // mimic datachannel.channelOpen
 	s0, err := a0.OpenStream(si, PayloadTypeWebRTCBinary)
@@ -1116,6 +1175,7 @@ func TestAssociationShutdownProcessesCumulativeTSNAck(t *testing.T) {
 
 func TestAssociationShutdownRejectsBufferedAmountLowWrite(t *testing.T) {
 	assoc := createTestAssociation(t, Config{})
+	t.Cleanup(assoc.closeBufferedAmountLowCallbacks)
 	assoc.cumulativeTSNAckPoint = 99
 	assoc.advancedPeerTSNAckPoint = 99
 	assoc.setState(established)
@@ -1124,14 +1184,15 @@ func TestAssociationShutdownRejectsBufferedAmountLowWrite(t *testing.T) {
 	require.NotNil(t, stream)
 	stream.bufferedAmount = 1
 
-	callbackCalled := false
-	callbackN := 0
-	var callbackErr error
-	var callbackState uint32
+	type callbackResult struct {
+		n     int
+		err   error
+		state uint32
+	}
+	callbackResultCh := make(chan callbackResult, 1)
 	stream.OnBufferedAmountLow(func() {
-		callbackCalled = true
-		callbackState = assoc.getState()
-		callbackN, callbackErr = stream.WriteSCTP([]byte("must be rejected"), PayloadTypeWebRTCBinary)
+		n, err := stream.WriteSCTP([]byte("must be rejected"), PayloadTypeWebRTCBinary)
+		callbackResultCh <- callbackResult{n: n, err: err, state: assoc.getState()}
 	})
 
 	assoc.inflightQueue.pushNoCheck(mkChunk(100, time.Now()))
@@ -1141,15 +1202,142 @@ func TestAssociationShutdownRejectsBufferedAmountLowWrite(t *testing.T) {
 	assoc.lock.Unlock()
 
 	require.NoError(t, err)
-	require.True(t, callbackCalled)
-	assert.Equal(t, shutdownReceived, callbackState)
-	assert.Zero(t, callbackN)
-	assert.ErrorIs(t, callbackErr, ErrPayloadDataStateNotExist)
+	var callback callbackResult
+	select {
+	case callback = <-callbackResultCh:
+	case <-time.After(time.Second):
+		require.FailNow(t, "buffered amount low callback was not called")
+	}
+	assert.Equal(t, shutdownAckSent, callback.state)
+	assert.Zero(t, callback.n)
+	assert.ErrorIs(t, callback.err, ErrPayloadDataStateNotExist)
 	assert.Zero(t, stream.BufferedAmount())
 	assert.Zero(t, assoc.inflightQueue.size())
 	assert.Zero(t, assoc.pendingQueue.size())
 	assert.Equal(t, shutdownAckSent, assoc.getState())
 	assert.True(t, assoc.willSendShutdownAck)
+}
+
+func TestAssociationBufferedAmountLowCallbacksAreSerialized(t *testing.T) {
+	assoc := createTestAssociation(t, Config{})
+	firstStream := assoc.createStream(1, false)
+	secondStream := assoc.createStream(2, false)
+	thirdStream := assoc.createStream(3, false)
+	for _, stream := range []*Stream{firstStream, secondStream, thirdStream} {
+		stream.bufferedAmount = 1
+	}
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	secondStarted := make(chan struct{})
+	thirdStarted := make(chan struct{}, 1)
+	firstStream.OnBufferedAmountLow(func() {
+		close(firstStarted)
+		<-releaseFirst
+	})
+	secondStream.OnBufferedAmountLow(func() {
+		close(secondStarted)
+	})
+	thirdStream.OnBufferedAmountLow(func() {
+		thirdStarted <- struct{}{}
+	})
+
+	assoc.releaseStreamBuffer(firstStream, 1)
+	requireChannelSignal(t, firstStarted, "first callback was not called")
+
+	assoc.releaseStreamBuffer(secondStream, 1)
+	assoc.closeBufferedAmountLowCallbacks()
+	assoc.releaseStreamBuffer(thirdStream, 1)
+
+	requireNoChannelSignal(t, secondStarted, 20*time.Millisecond, "callbacks ran concurrently")
+
+	close(releaseFirst)
+	requireChannelSignal(t, secondStarted, "queued callback was not drained")
+	assoc.bufferedAmountLowCallbacks.wait()
+	requireNoChannelSignal(t, thirdStarted, 0, "callback submitted after close was called")
+}
+
+func TestAssociationBufferedAmountLowCallbacksAreCoalescedPerStream(t *testing.T) {
+	assoc := createTestAssociation(t, Config{})
+	blockingStream := assoc.createStream(1, false)
+	queuedStream := assoc.createStream(2, false)
+
+	blockingStarted := make(chan struct{})
+	releaseBlocking := make(chan struct{})
+	queuedCallbacks := make(chan int, 2)
+	assoc.bufferedAmountLowCallbacks.dispatch(blockingStream, func() {
+		close(blockingStarted)
+		<-releaseBlocking
+	})
+	requireChannelSignal(t, blockingStarted, "blocking callback was not called")
+
+	assoc.bufferedAmountLowCallbacks.dispatch(queuedStream, func() {
+		queuedCallbacks <- 1
+	})
+	assoc.bufferedAmountLowCallbacks.dispatch(queuedStream, func() {
+		queuedCallbacks <- 2
+	})
+	close(releaseBlocking)
+
+	select {
+	case callback := <-queuedCallbacks:
+		assert.Equal(t, 1, callback)
+	case <-time.After(time.Second):
+		require.FailNow(t, "queued callback was not called")
+	}
+	select {
+	case <-queuedCallbacks:
+		require.FailNow(t, "duplicate callback was not coalesced")
+	case <-time.After(20 * time.Millisecond):
+	}
+}
+
+func TestAssociationBufferedAmountLowCallbackCanFireAgain(t *testing.T) {
+	assoc := createTestAssociation(t, Config{})
+	stream := assoc.createStream(1, false)
+	stream.SetBufferedAmountLowThreshold(1)
+	callbacks := make(chan struct{}, 2)
+	stream.OnBufferedAmountLow(func() {
+		callbacks <- struct{}{}
+	})
+
+	for range 2 {
+		stream.lock.Lock()
+		stream.bufferedAmount = 2
+		stream.lock.Unlock()
+		assoc.releaseStreamBuffer(stream, 1)
+		requireChannelSignal(t, callbacks, "callback was not called after a new threshold crossing")
+	}
+}
+
+func requireChannelSignal(t *testing.T, signal <-chan struct{}, message string) {
+	t.Helper()
+
+	select {
+	case <-signal:
+	case <-time.After(time.Second):
+		require.FailNow(t, message)
+	}
+}
+
+func requireNoChannelSignal(t *testing.T, signal <-chan struct{}, timeout time.Duration, message string) {
+	t.Helper()
+
+	if timeout == 0 {
+		select {
+		case <-signal:
+			require.FailNow(t, message)
+		default:
+		}
+
+		return
+	}
+
+	select {
+	case <-signal:
+		require.FailNow(t, message)
+	case <-time.After(timeout):
+	}
 }
 
 func TestAssociationShutdownUnblocksPendingWrites(t *testing.T) {
@@ -2378,7 +2566,7 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 		assert.NoError(t, err, "failed to establish session pair")
 
 		// When we set the reliability value to 0 [times], then it will cause
-		// the chunk to be abandoned immediately after the first transmission.
+		// the chunk to be abandoned when its first retransmission is attempted.
 		s0.SetReliabilityParams(false, ReliabilityTypeRexmit, 0)
 		s1.SetReliabilityParams(false, ReliabilityTypeRexmit, 0) // doesn't matter
 
@@ -2428,7 +2616,7 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 		a0.rtoMgr.setRTO(100.0, true)
 
 		// When we set the reliability value to 0 [times], then it will cause
-		// the chunk to be abandoned immediately after the first transmission.
+		// the chunk to be abandoned when its first retransmission is attempted.
 		s0.SetReliabilityParams(false, ReliabilityTypeRexmit, 0)
 		s1.SetReliabilityParams(false, ReliabilityTypeRexmit, 0) // doesn't matter
 
@@ -2474,7 +2662,7 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 		assert.NoError(t, err, "failed to establish session pair")
 
 		// When we set the reliability value to 0 [times], then it will cause
-		// the chunk to be abandoned immediately after the first transmission.
+		// the chunk to be abandoned when its first retransmission is attempted.
 		s0.SetReliabilityParams(true, ReliabilityTypeRexmit, 0)
 		s1.SetReliabilityParams(true, ReliabilityTypeRexmit, 0) // doesn't matter
 
@@ -2521,7 +2709,7 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 		assert.NoError(t, err, "failed to establish session pair")
 
 		// When we set the reliability value to 0 [times], then it will cause
-		// the chunk to be abandoned immediately after the first transmission.
+		// the chunk to be abandoned when its first retransmission is attempted.
 		s0.SetReliabilityParams(true, ReliabilityTypeRexmit, 0)
 		s1.SetReliabilityParams(true, ReliabilityTypeRexmit, 0) // doesn't matter
 
@@ -2551,6 +2739,222 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
 		assert.Equal(t, 0, len(s0.reassemblyQueue.unordered), "should be nothing in the unordered queue")
 		assert.Equal(t, 0, len(s0.reassemblyQueue.unorderedChunks), "should be nothing in the unorderedChunks list")
+		closeAssociationPair(br, a0, a1)
+	})
+
+	for _, testCase := range []struct {
+		name         string
+		unordered    bool
+		interleaving bool
+	}{
+		{name: "Rexmit ordered partially inflight fragments", unordered: false, interleaving: false},
+		{name: "Rexmit unordered partially inflight fragments", unordered: true, interleaving: false},
+		{name: "Rexmit ordered partially inflight interleaved fragments", unordered: false, interleaving: true},
+		{name: "Rexmit unordered partially inflight interleaved fragments", unordered: true, interleaving: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			lim := test.TimeOut(time.Second * 10)
+			defer lim.Stop()
+
+			const si uint16 = 3
+			br := test.NewBridge()
+			a0, a1, err := createNewAssociationPairWithInterleaving(
+				br,
+				ackModeNoDelay,
+				0,
+				testCase.interleaving,
+				testCase.interleaving,
+			)
+			require.NoError(t, err, "failed to create associations")
+			defer closeAssociationPair(br, a0, a1)
+
+			s0, s1, err := establishSessionPair(br, a0, a1, si)
+			require.NoError(t, err, "failed to establish session pair")
+			s0.SetReliabilityParams(testCase.unordered, ReliabilityTypeRexmit, 0)
+			a0.rtoMgr.setRTO(100.0, true)
+
+			// Restrict cwnd to one packet so only the beginning fragment gets a TSN.
+			a0.lock.Lock()
+			a0.setCWND(a0.MTU())
+			a0.setRWND(1_000_000)
+			a0.lock.Unlock()
+
+			probe := installBridgePacketProbe(br, 0, 5)
+			written, err := s0.WriteSCTP(sbuf1, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			require.Equal(t, len(sbuf1), written)
+
+			written, err = s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			require.Equal(t, len(sbuf), written)
+
+			require.Eventually(t, func() bool {
+				a0.lock.RLock()
+				defer a0.lock.RUnlock()
+
+				return probe.targetTSNDrops.Load() == 1 &&
+					a0.inflightQueue.size() == 1 && a0.pendingQueue.size() == 2
+			}, time.Second, time.Millisecond, "message never became partially inflight")
+
+			flushBuffers(br, a0, a1)
+
+			rbuf := make([]byte, len(sbuf1))
+			n, ppi, err := s1.ReadSCTP(rbuf)
+			require.NoError(t, err, "ReadSCTP failed")
+			require.Equal(t, PayloadTypeWebRTCBinary, ppi)
+			require.Equal(t, sbuf, rbuf[:n], "only the message after the abandoned fragments should be delivered")
+
+			assert.Equal(t, uint64(1), probe.targetTSNDrops.Load(),
+				"the abandoned fragment must only have its original transmission")
+			assert.GreaterOrEqual(t, probe.forwardTSNs.Load(), uint64(1),
+				"the abandoned message should be covered by a FORWARD TSN")
+			assert.Zero(t, probe.unmarshalFailures.Load(), "every bridged packet should parse")
+			assert.Zero(t, a0.BufferedAmount(), "association buffer should be fully released")
+			assert.Zero(t, s0.BufferedAmount(), "stream buffer should be fully released")
+
+			br.Process()
+			assert.False(t, s1.reassemblyQueue.isReadable(), "abandoned fragments must not become readable")
+		})
+	}
+
+	t.Run("Rexmit limit 0 not abandoned at first send", func(t *testing.T) {
+		lim := test.TimeOut(time.Second * 10)
+		defer lim.Stop()
+
+		const si uint16 = 4
+		br := test.NewBridge()
+
+		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
+		assert.NoError(t, err, "failed to create associations")
+
+		s0, s1, err := establishSessionPair(br, a0, a1, si)
+		assert.NoError(t, err, "failed to establish session pair")
+
+		probe := installBridgePacketCounter(br, 0)
+
+		s0.SetReliabilityParams(false, ReliabilityTypeRexmit, 0)
+		s1.SetReliabilityParams(false, ReliabilityTypeRexmit, 0) // doesn't matter
+
+		n, err := s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
+		assert.NoError(t, err)
+		assert.Equal(t, len(sbuf), n, "unexpected length of written data")
+
+		// The chunk is now in flight (buffered in the bridge, not yet delivered).
+		// A FORWARD TSN issued at this point would overtake it and make the
+		// receiver discard it on arrival, even though it was never lost.
+		assert.Eventually(t, func() bool {
+			a0.lock.RLock()
+			defer a0.lock.RUnlock()
+
+			return a0.inflightQueue.size() > 0
+		}, time.Second, time.Millisecond, "chunk was not sent")
+
+		a0.lock.RLock()
+		inflight, ok := a0.inflightQueue.get(a0.cumulativeTSNAckPoint + 1)
+		assert.True(t, ok, "chunk should be in the inflight queue")
+		assert.False(t, inflight.abandoned(), "chunk must not be abandoned at first transmission")
+		assert.Equal(t, uint32(1), inflight.nSent)
+		a0.lock.RUnlock()
+
+		flushBuffers(br, a0, a1)
+
+		buf := make([]byte, 2000)
+		n, ppi, err := s1.ReadSCTP(buf)
+		assert.NoError(t, err, "ReadSCTP failed")
+		assert.Equal(t, sbuf, buf[:n], "unexpected received data")
+		assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+		assert.Equal(t, uint64(0), probe.forwardTSNs.Load(), "no FORWARD TSN should be sent without a loss")
+
+		closeAssociationPair(br, a0, a1)
+	})
+
+	t.Run("Rexmit limit 1 retransmits once", func(t *testing.T) {
+		lim := test.TimeOut(time.Second * 10)
+		defer lim.Stop()
+
+		const si uint16 = 5
+		br := test.NewBridge()
+
+		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
+		assert.NoError(t, err, "failed to create associations")
+
+		s0, s1, err := establishSessionPair(br, a0, a1, si)
+		assert.NoError(t, err, "failed to establish session pair")
+
+		probe := installBridgePacketCounter(br, 0)
+
+		s0.SetReliabilityParams(false, ReliabilityTypeRexmit, 1)
+		s1.SetReliabilityParams(false, ReliabilityTypeRexmit, 1) // doesn't matter
+
+		// DropNextNWrites is evaluated before the bridge filter, so the dropped packet
+		// never reaches the probe; the probe here only counts.
+		br.DropNextNWrites(0, 1) // drop the first packet; its single allowed retransmission must deliver it
+
+		for i := range uint32(2) {
+			binary.BigEndian.PutUint32(sbuf, i)
+			written, writeErr := s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
+			assert.NoError(t, writeErr)
+			assert.Equal(t, len(sbuf), written, "unexpected length of written data")
+		}
+
+		flushBuffers(br, a0, a1)
+
+		buf := make([]byte, 2000)
+		for i := range uint32(2) {
+			n, ppi, err := s1.ReadSCTP(buf)
+			assert.NoError(t, err, "ReadSCTP failed")
+			assert.Equal(t, len(sbuf), n, "unexpected length of received data")
+			assert.Equal(t, i, binary.BigEndian.Uint32(buf[:n]), "unexpected received data")
+			assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+		}
+		assert.Equal(t, uint64(0), probe.forwardTSNs.Load(), "no FORWARD TSN should be sent within the retransmission limit")
+
+		closeAssociationPair(br, a0, a1)
+	})
+
+	t.Run("Rexmit limit 1 abandons on second retransmission", func(t *testing.T) {
+		lim := test.TimeOut(time.Second * 10)
+		defer lim.Stop()
+
+		const si uint16 = 6
+		br := test.NewBridge()
+
+		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
+		assert.NoError(t, err, "failed to create associations")
+
+		s0, s1, err := establishSessionPair(br, a0, a1, si)
+		assert.NoError(t, err, "failed to establish session pair")
+
+		// Drop every transmission of the first chunk (cap well above the two expected)
+		// so the drop count reflects how many times the sender actually sent it.
+		probe := installBridgePacketProbe(br, 0, 5)
+
+		s0.SetReliabilityParams(false, ReliabilityTypeRexmit, 1)
+		s1.SetReliabilityParams(false, ReliabilityTypeRexmit, 1) // doesn't matter
+
+		for i := range uint32(2) {
+			binary.BigEndian.PutUint32(sbuf, i)
+			written, writeErr := s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
+			assert.NoError(t, writeErr)
+			assert.Equal(t, len(sbuf), written, "unexpected length of written data")
+		}
+
+		flushBuffers(br, a0, a1)
+
+		buf := make([]byte, 2000)
+		n, ppi, err := s1.ReadSCTP(buf)
+		assert.NoError(t, err, "ReadSCTP failed")
+		assert.Equal(t, len(sbuf), n, "unexpected length of received data")
+		assert.Equal(t, uint32(1), binary.BigEndian.Uint32(buf[:n]), "only the second message should be delivered")
+		assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+
+		assert.Equal(t, uint64(2), probe.targetTSNDrops.Load(),
+			"first chunk should be transmitted exactly twice (original + one retransmission)")
+		assert.GreaterOrEqual(t, probe.forwardTSNs.Load(), uint64(1), "abandoned chunk should be covered by a FORWARD TSN")
+		assert.Equal(t, uint64(0), probe.unmarshalFailures.Load(), "every bridged packet should parse")
+
+		br.Process()
+		assert.False(t, s1.reassemblyQueue.isReadable(), "abandoned message must not become readable")
 		closeAssociationPair(br, a0, a1)
 	})
 
@@ -2650,6 +3054,797 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 		assert.Equal(t, 0, len(s0.reassemblyQueue.unorderedChunks), "should be nothing in the unorderedChunks list")
 		closeAssociationPair(br, a0, a1)
 	})
+}
+
+// When a retransmission limit is exhausted before all fragments have TSNs, the
+// remaining fragments are discarded and an unsent ending placeholder closes the
+// message's TSN range. This permits a FORWARD TSN without exceeding the limit,
+// even when cwnd or rwnd prevents the pending ending fragment from being sent.
+func TestPRSCTP_PartiallyInflightMessageUsesAbandonedEndingPlaceholder(t *testing.T) {
+	for _, testCase := range []struct {
+		name         string
+		rwnd         uint32
+		interleaving bool
+	}{
+		{name: "positive receiver window", rwnd: 1_000_000},
+		{name: "zero receiver window", rwnd: 0},
+		{name: "interleaved message", rwnd: 1_000_000, interleaving: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			assoc := newRackTestAssoc(t)
+
+			assoc.lock.Lock()
+			defer assoc.lock.Unlock()
+
+			if testCase.interleaving {
+				assoc.useInterleaving = true
+				assoc.useIForwardTSN = true
+				require.NoError(t, assoc.pendingQueue.setInterleaving(true))
+			} else {
+				assoc.useForwardTSN = true
+			}
+			stream := assoc.createStream(1, false)
+			stream.setReliabilityParams(false, ReliabilityTypeRexmit, 0)
+
+			assoc.myNextTSN = 100
+			assoc.setCWND(assoc.MTU())
+			assoc.setRWND(testCase.rwnd)
+
+			head := mkChunk(100, time.Now())
+			head.endingFragment = false
+			head.iData = testCase.interleaving
+			head.messageIdentifier = 7
+
+			endingFragment := &chunkPayloadData{
+				streamIdentifier:     head.streamIdentifier,
+				streamSequenceNumber: head.streamSequenceNumber,
+				beginningFragment:    false,
+				endingFragment:       true,
+				messageIdentifier:    head.messageIdentifier,
+				userData:             []byte("pending ending fragment"),
+				iData:                testCase.interleaving,
+				head:                 head,
+			}
+			headBytes := len(head.userData)
+			pendingBytes := len(endingFragment.userData)
+			assoc.pendingQueue.push(head)
+			assoc.pendingQueue.push(endingFragment)
+			require.Same(t, head, assoc.pendingQueue.peek())
+			assoc.movePendingDataChunkToInflightQueue(head)
+			assoc.inflightQueue.markToRetransmit(head)
+
+			bufferReleases := map[*Stream]int{}
+			budget := assoc.tlrCurrentBurstBudgetScaledLocked()
+			consumed := false
+			packets := assoc.getDataPacketsToRetransmit(&budget, &consumed, bufferReleases)
+
+			assert.Empty(t, packets, "no DATA retransmission may exceed the limit")
+			assert.True(t, head.abandoned())
+			assert.Equal(t, uint32(1), head.nSent, "the original transmission is the only transmission")
+			assert.Zero(t, assoc.inflightQueue.getNumBytes(), "abandoned DATA is no longer outstanding")
+			assert.True(t, assoc.willSendForwardTSN)
+			assert.Equal(t, uint32(101), assoc.advancedPeerTSNAckPoint)
+
+			placeholder, ok := assoc.inflightQueue.get(101)
+			require.True(t, ok)
+			assert.True(t, placeholder.endingFragment)
+			assert.Empty(t, placeholder.userData)
+			assert.Zero(t, placeholder.nSent, "the ending placeholder must never be transmitted")
+			assert.True(t, placeholder.abandoned())
+			if testCase.interleaving {
+				forwardTSN := assoc.createIForwardTSN()
+				require.Len(t, forwardTSN.streams, 1)
+				assert.Equal(t, head.messageIdentifier, forwardTSN.streams[0].messageIdentifier)
+			}
+
+			chunks, _ := assoc.popPendingDataChunksToSend(&budget, &consumed)
+			assert.Empty(t, chunks)
+			assert.Zero(t, assoc.pendingQueue.size())
+			assert.Equal(t, headBytes+pendingBytes, bufferReleases[stream])
+
+			bytesReleased, totalBytesAcked, _, _, _, _, err := assoc.processSelectiveAck(&chunkSelectiveAck{
+				cumulativeTSNAck: 101,
+			})
+			require.NoError(t, err)
+			assert.Zero(t, bytesReleased[head.streamIdentifier], "abandoned payload was already released")
+			assert.Zero(t, totalBytesAcked, "abandoned DATA must not increase cwnd")
+		})
+	}
+}
+
+func TestPRSCTP_AbandonedEndingPlaceholderPrecedesStreamReset(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	assoc.useForwardTSN = true
+	stream := assoc.createStream(1, false)
+	stream.setReliabilityParams(false, ReliabilityTypeRexmit, 0)
+	assoc.myNextTSN = 100
+	assoc.setCWND(assoc.MTU())
+	assoc.setRWND(1_000_000)
+
+	head := mkChunk(0, time.Time{})
+	head.endingFragment = false
+	endingFragment := &chunkPayloadData{
+		streamIdentifier:       head.streamIdentifier,
+		streamSequenceNumber:   head.streamSequenceNumber,
+		beginningFragment:      false,
+		endingFragment:         true,
+		fragmentSequenceNumber: 1,
+		userData:               []byte("pending ending fragment"),
+		head:                   head,
+	}
+	stream.bufferedAmount = uint64(len(head.userData) + len(endingFragment.userData))
+	assoc.pendingQueue.push(head)
+	assoc.pendingQueue.push(endingFragment)
+	require.True(t, assoc.movePendingDataChunkToInflightQueue(head))
+	assoc.inflightQueue.markToRetransmit(head)
+
+	bufferReleases := map[*Stream]int{}
+	budget := assoc.tlrCurrentBurstBudgetScaledLocked()
+	consumed := false
+	packets := assoc.getDataPacketsToRetransmit(&budget, &consumed, bufferReleases)
+	require.Empty(t, packets)
+	assoc.releaseStreamBuffer(stream, bufferReleases[stream])
+	placeholder, ok := assoc.inflightQueue.get(101)
+	require.True(t, ok)
+	require.True(t, placeholder.abandoned())
+
+	require.NoError(t, stream.Close())
+	rawPackets, ok := assoc.gatherOutbound()
+	require.True(t, ok)
+
+	forwardTSNFound := false
+	resetFound := false
+	for _, rawPacket := range rawPackets {
+		packetData := &packet{}
+		require.NoError(t, packetData.unmarshal(true, rawPacket))
+		for _, outboundChunk := range packetData.chunks {
+			switch typedChunk := outboundChunk.(type) {
+			case *chunkPayloadData:
+				assert.Fail(t, "ending placeholder was serialized as DATA")
+			case *chunkForwardTSN:
+				forwardTSNFound = true
+				assert.Equal(t, placeholder.tsn, typedChunk.newCumulativeTSN)
+			case *chunkReconfig:
+				resetRequest, isResetRequest := typedChunk.paramA.(*paramOutgoingResetRequest)
+				if isResetRequest {
+					resetFound = true
+					assert.Equal(t, placeholder.tsn, resetRequest.senderLastTSN)
+					assert.Equal(t, []uint16{stream.streamIdentifier}, resetRequest.streamIdentifiers)
+				}
+			}
+		}
+	}
+
+	assert.True(t, forwardTSNFound)
+	assert.True(t, resetFound)
+	assert.Zero(t, assoc.pendingQueue.size())
+	assert.Zero(t, stream.BufferedAmount())
+}
+
+func TestPRSCTP_RetransmitLimitChecksCandidateChunk(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+
+	assoc.useForwardTSN = true
+	stream := assoc.createStream(1, false)
+	stream.setReliabilityParams(false, ReliabilityTypeRexmit, 1)
+	assoc.setCWND(1_000_000)
+	assoc.setRWND(1_000_000)
+
+	head := mkChunk(100, time.Now())
+	head.endingFragment = false
+	head.retransmit = true
+	endingFragment := &chunkPayloadData{
+		tsn:                    101,
+		streamIdentifier:       head.streamIdentifier,
+		streamSequenceNumber:   head.streamSequenceNumber,
+		beginningFragment:      false,
+		endingFragment:         true,
+		fragmentSequenceNumber: 1,
+		userData:               []byte("ending fragment"),
+		nSent:                  2,
+		head:                   head,
+	}
+	endingFragment.setAllInflight()
+	assoc.inflightQueue.pushNoCheck(head)
+	assoc.inflightQueue.pushNoCheck(endingFragment)
+
+	bufferReleases := map[*Stream]int{}
+	packets := assoc.getDataPacketsToRetransmit(nil, nil, bufferReleases)
+
+	require.Len(t, packets, 1)
+	require.Len(t, packets[0].chunks, 1)
+	assert.Same(t, head, packets[0].chunks[0])
+	assert.False(t, head.abandoned(), "a sibling that is not being retransmitted must not exhaust the message limit")
+	assert.Equal(t, uint32(2), head.nSent, "the candidate chunk gets its first retransmission")
+	assert.Equal(t, uint32(2), endingFragment.nSent)
+	assert.Empty(t, bufferReleases)
+	assert.False(t, assoc.willSendForwardTSN)
+}
+
+func TestPRSCTP_RetransmitLimitAbandonsMessageBeforeSelectingFragments(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+
+	assoc.useForwardTSN = true
+	stream := assoc.createStream(1, false)
+	stream.setReliabilityParams(false, ReliabilityTypeRexmit, 1)
+	assoc.setCWND(1_000_000)
+	assoc.setRWND(1_000_000)
+
+	head := mkChunk(100, time.Now())
+	head.endingFragment = false
+	head.retransmit = true
+	endingFragment := &chunkPayloadData{
+		tsn:                    101,
+		streamIdentifier:       head.streamIdentifier,
+		streamSequenceNumber:   head.streamSequenceNumber,
+		beginningFragment:      false,
+		endingFragment:         true,
+		fragmentSequenceNumber: 1,
+		userData:               []byte("ending fragment"),
+		nSent:                  2,
+		retransmit:             true,
+		head:                   head,
+	}
+	endingFragment.setAllInflight()
+	assoc.inflightQueue.pushNoCheck(head)
+	assoc.inflightQueue.pushNoCheck(endingFragment)
+
+	bufferReleases := map[*Stream]int{}
+	budget := assoc.tlrCurrentBurstBudgetScaledLocked()
+	consumed := false
+	packets := assoc.getDataPacketsToRetransmit(&budget, &consumed, bufferReleases)
+
+	assert.Empty(t, packets, "no fragment may remain selected after its message is abandoned")
+	assert.True(t, head.abandoned())
+	assert.True(t, endingFragment.abandoned())
+	assert.Equal(t, uint32(1), head.nSent, "the earlier fragment must not be retransmitted")
+	assert.Equal(t, uint32(2), endingFragment.nSent)
+	assert.Zero(t, assoc.inflightQueue.getNumBytes())
+	assert.Equal(t, len("x")+len("ending fragment"), bufferReleases[stream])
+	assert.True(t, assoc.willSendForwardTSN)
+	assert.Equal(t, uint32(101), assoc.advancedPeerTSNAckPoint)
+}
+
+func TestPRSCTP_FastRetransmitAbandonsMessageBeforeSendingPendingFragments(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+
+	assoc.lock.Lock()
+	assoc.useForwardTSN = true
+	stream := assoc.createStream(1, false)
+	stream.setReliabilityParams(false, ReliabilityTypeRexmit, 0)
+	assoc.myNextTSN = 100
+	assoc.setCWND(1_000_000)
+	assoc.setRWND(1_000_000)
+
+	head := mkChunk(0, time.Time{})
+	head.endingFragment = false
+	endingFragment := &chunkPayloadData{
+		streamIdentifier:       head.streamIdentifier,
+		streamSequenceNumber:   head.streamSequenceNumber,
+		beginningFragment:      false,
+		endingFragment:         true,
+		fragmentSequenceNumber: 1,
+		userData:               []byte("pending ending fragment"),
+		head:                   head,
+	}
+	stream.bufferedAmount = uint64(len(head.userData) + len(endingFragment.userData))
+	assoc.pendingQueue.push(head)
+	assoc.pendingQueue.push(endingFragment)
+	assoc.movePendingDataChunkToInflightQueue(head)
+	head.missIndicator = 3
+	assoc.willRetransmitFast = true
+	assoc.lock.Unlock()
+
+	rawPackets, ok := assoc.gatherOutbound()
+	require.True(t, ok)
+
+	forwardTSNFound := false
+	for _, rawPacket := range rawPackets {
+		packetData := packet{}
+		require.NoError(t, packetData.unmarshal(true, rawPacket))
+		for _, outboundChunk := range packetData.chunks {
+			switch outboundChunk.(type) {
+			case *chunkPayloadData:
+				assert.Fail(t, "abandoned message fragment was serialized as DATA")
+			case *chunkForwardTSN:
+				forwardTSNFound = true
+			}
+		}
+	}
+
+	assert.True(t, forwardTSNFound, "FORWARD TSN should replace the abandoned message")
+	assert.True(t, head.abandoned())
+	assert.Equal(t, uint32(1), head.nSent, "the original transmission is the only transmission")
+	assert.Zero(t, endingFragment.nSent, "the pending ending fragment must never be transmitted")
+	assert.Zero(t, assoc.pendingQueue.size())
+	assert.Zero(t, assoc.inflightQueue.getNumBytes())
+	assert.Zero(t, stream.BufferedAmount())
+}
+
+func TestPRSCTP_BufferReleaseCallbackCanWriteWithBlockWrite(t *testing.T) {
+	conn := &recordConn{done: make(chan struct{})}
+	assoc := createTestAssociation(t, Config{
+		NetConn:    conn,
+		BlockWrite: true,
+	})
+	assoc.setState(established)
+	assoc.peerVerificationTag = 1
+	assoc.sourcePort = defaultSCTPSrcDstPort
+	assoc.destinationPort = defaultSCTPSrcDstPort
+
+	assoc.lock.Lock()
+	assoc.useForwardTSN = true
+	assoc.cumulativeTSNAckPoint = 99
+	assoc.advancedPeerTSNAckPoint = 99
+	assoc.myNextTSN = 101
+	assoc.setCWND(1_000_000)
+	assoc.setRWND(0)
+
+	stream := assoc.createStream(1, false)
+	stream.setReliabilityParams(false, ReliabilityTypeRexmit, 0)
+
+	abandoned := mkChunk(100, time.Now())
+	abandoned.retransmit = true
+	abandoned.setAllInflight()
+	assoc.inflightQueue.pushNoCheck(abandoned)
+
+	pending := &chunkPayloadData{
+		streamIdentifier:     stream.streamIdentifier,
+		streamSequenceNumber: 2,
+		beginningFragment:    true,
+		endingFragment:       true,
+		payloadType:          PayloadTypeWebRTCBinary,
+		userData:             []byte("p"),
+	}
+	assoc.pendingQueue.push(pending)
+	assoc.writePending = true
+	stream.bufferedAmount = uint64(len(abandoned.userData) + len(pending.userData))
+	stream.bufferedAmountLow = uint64(len(pending.userData))
+	assoc.lock.Unlock()
+
+	callbackStarted := make(chan struct{})
+	callbackDone := make(chan error, 1)
+	stream.OnBufferedAmountLow(func() {
+		close(callbackStarted)
+		_, err := stream.WriteSCTP([]byte("callback"), PayloadTypeWebRTCBinary)
+		callbackDone <- err
+	})
+
+	go assoc.writeLoop()
+	t.Cleanup(func() {
+		require.NoError(t, assoc.close())
+	})
+
+	select {
+	case <-callbackStarted:
+	case <-time.After(time.Second):
+		require.FailNow(t, "buffer release callback was not invoked")
+	}
+
+	require.Eventually(t, func() bool {
+		raw, ok := conn.firstWrite()
+		if !ok {
+			return false
+		}
+		packetData := &packet{}
+		if err := packetData.unmarshal(true, raw); err != nil {
+			return false
+		}
+		for _, outboundChunk := range packetData.chunks {
+			if _, ok := outboundChunk.(*chunkForwardTSN); ok {
+				return true
+			}
+		}
+
+		return false
+	}, time.Second, 5*time.Millisecond, "writeLoop must send FORWARD TSN while the callback is blocked in Write")
+
+	assoc.lock.Lock()
+	assoc.setRWND(1_000_000)
+	assoc.lock.Unlock()
+	assoc.awakeWriteLoop()
+
+	select {
+	case err := <-callbackDone:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		require.FailNow(t, "callback WriteSCTP remained blocked")
+	}
+}
+
+func TestPRSCTP_BlockWriteUnblocksWhenOnlyDiscardedFragmentsDrain(t *testing.T) {
+	assoc := createTestAssociation(t, Config{BlockWrite: true})
+	assoc.setState(established)
+	assoc.cumulativeTSNAckPoint = 99
+	assoc.advancedPeerTSNAckPoint = 99
+	assoc.myNextTSN = 100
+	assoc.useForwardTSN = true
+	assoc.setCWND(assoc.MTU())
+	assoc.setRWND(1_000_000)
+
+	stream := assoc.createStream(1, false)
+	stream.setReliabilityParams(false, ReliabilityTypeRexmit, 0)
+	require.NoError(t, stream.SetWriteDeadline(time.Now().Add(time.Second)))
+
+	head := mkChunk(0, time.Time{})
+	head.endingFragment = false
+	endingFragment := &chunkPayloadData{
+		streamIdentifier:       head.streamIdentifier,
+		streamSequenceNumber:   head.streamSequenceNumber,
+		beginningFragment:      false,
+		endingFragment:         true,
+		fragmentSequenceNumber: 1,
+		payloadType:            PayloadTypeWebRTCBinary,
+		userData:               []byte("pending ending fragment"),
+		head:                   head,
+	}
+	assoc.pendingQueue.push(head)
+	assoc.pendingQueue.push(endingFragment)
+	require.True(t, assoc.movePendingDataChunkToInflightQueue(head))
+	assoc.inflightQueue.markToRetransmit(head)
+	assoc.writePending = true
+
+	type writeResult struct {
+		n   int
+		err error
+	}
+	writeDone := make(chan writeResult, 1)
+	go func() {
+		n, err := stream.WriteSCTP([]byte("next"), PayloadTypeWebRTCBinary)
+		writeDone <- writeResult{n: n, err: err}
+	}()
+
+	select {
+	case result := <-writeDone:
+		require.FailNow(t, "second write did not block", "n=%d err=%v", result.n, result.err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	assoc.lock.Lock()
+	bufferReleases := map[*Stream]int{}
+	packets := assoc.getDataPacketsToRetransmit(nil, nil, bufferReleases)
+	chunks, streamsToReset := assoc.popPendingDataChunksToSend(nil, nil)
+	pendingSize := assoc.pendingQueue.size()
+	writePending := assoc.writePending
+	assoc.lock.Unlock()
+
+	assert.Empty(t, packets, "the exhausted message must not be retransmitted")
+	assert.Empty(t, chunks, "draining discarded fragments must not emit DATA")
+	assert.Empty(t, streamsToReset)
+	assert.Zero(t, pendingSize)
+	assert.False(t, writePending, "discard-only progress must notify the blocked writer")
+
+	select {
+	case result := <-writeDone:
+		require.NoError(t, result.err)
+		assert.Equal(t, len("next"), result.n)
+	case <-time.After(time.Second):
+		require.FailNow(t, "discarding pending fragments did not unblock the next write")
+	}
+}
+
+func TestPRSCTP_RetransmitLimitAbandonsBeforeBurstBudget(t *testing.T) {
+	t.Run("T3 retransmission", func(t *testing.T) {
+		assoc := newRackTestAssoc(t)
+
+		assoc.lock.Lock()
+		defer assoc.lock.Unlock()
+
+		assoc.useForwardTSN = true
+		stream := assoc.createStream(1, false)
+		stream.setReliabilityParams(false, ReliabilityTypeRexmit, 0)
+		assoc.tlrActive = true
+
+		chunkPayload := mkChunk(100, time.Now())
+		chunkPayload.retransmit = true
+		chunkPayload.setAllInflight()
+		assoc.inflightQueue.pushNoCheck(chunkPayload)
+
+		budget := int64(0)
+		consumed := true
+		packets := assoc.getDataPacketsToRetransmit(&budget, &consumed, map[*Stream]int{})
+
+		assert.Empty(t, packets)
+		assert.True(t, chunkPayload.abandoned(), "burst budget must not delay abandonment")
+		assert.False(t, chunkPayload.retransmit)
+		assert.True(t, assoc.willSendForwardTSN)
+	})
+
+	t.Run("fast retransmission", func(t *testing.T) {
+		assoc := newRackTestAssoc(t)
+
+		assoc.lock.Lock()
+		defer assoc.lock.Unlock()
+
+		assoc.useForwardTSN = true
+		stream := assoc.createStream(1, false)
+		stream.setReliabilityParams(false, ReliabilityTypeRexmit, 0)
+		assoc.tlrActive = true
+		assoc.willRetransmitFast = true
+
+		chunkPayload := mkChunk(100, time.Now())
+		chunkPayload.missIndicator = 3
+		chunkPayload.setAllInflight()
+		assoc.inflightQueue.pushNoCheck(chunkPayload)
+
+		budget := int64(0)
+		consumed := true
+		rawPackets := assoc.gatherOutboundFastRetransmissionPackets(
+			nil,
+			&budget,
+			&consumed,
+			map[*Stream]int{},
+		)
+
+		assert.Empty(t, rawPackets)
+		assert.True(t, chunkPayload.abandoned(), "burst budget must not delay abandonment")
+		assert.Equal(t, uint32(1), chunkPayload.nSent)
+		assert.Zero(t, chunkPayload.missIndicator, "abandoned candidate must clear its miss indicator")
+		assert.True(t, assoc.willSendForwardTSN)
+	})
+}
+
+func TestPRSCTP_FastRetransmitCapDoesNotDelayLaterAbandonment(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+
+	assoc.useForwardTSN = true
+	assoc.createStream(1, false)
+	rexmitStream := assoc.createStream(2, false)
+	rexmitStream.setReliabilityParams(false, ReliabilityTypeRexmit, 0)
+
+	fullPacket := mkChunk(100, time.Now())
+	fullPacket.userData = make([]byte, maxPayloadSizeForMTU(assoc.MTU(), false))
+	fullPacket.missIndicator = 3
+	fullPacket.setAllInflight()
+	capTrigger := mkChunk(101, time.Now())
+	capTrigger.missIndicator = 3
+	capTrigger.setAllInflight()
+	abandoned := mkChunk(102, time.Now())
+	abandoned.streamIdentifier = rexmitStream.streamIdentifier
+	abandoned.missIndicator = 3
+	abandoned.setAllInflight()
+	assoc.inflightQueue.pushNoCheck(fullPacket)
+	assoc.inflightQueue.pushNoCheck(capTrigger)
+	assoc.inflightQueue.pushNoCheck(abandoned)
+
+	chunks, abandonedAny := assoc.selectFastRetransmissionChunks(nil, nil, map[*Stream]int{})
+
+	require.Equal(t, []*chunkPayloadData{fullPacket}, chunks)
+	assert.True(t, abandonedAny)
+	assert.True(t, abandoned.abandoned(), "the fast retransmit cap must not delay a later abandonment")
+	assert.Zero(t, abandoned.missIndicator)
+}
+
+func TestPRSCTP_FastRetransmitBudgetDoesNotDelayLaterAbandonment(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+
+	assoc.useForwardTSN = true
+	assoc.createStream(1, false)
+	rexmitStream := assoc.createStream(2, false)
+	rexmitStream.setReliabilityParams(false, ReliabilityTypeRexmit, 0)
+	assoc.tlrActive = true
+
+	budgetTrigger := mkChunk(100, time.Now())
+	budgetTrigger.missIndicator = 3
+	budgetTrigger.setAllInflight()
+	abandoned := mkChunk(101, time.Now())
+	abandoned.streamIdentifier = rexmitStream.streamIdentifier
+	abandoned.missIndicator = 3
+	abandoned.setAllInflight()
+	assoc.inflightQueue.pushNoCheck(budgetTrigger)
+	assoc.inflightQueue.pushNoCheck(abandoned)
+
+	budget := int64(0)
+	consumed := true
+	chunks, abandonedAny := assoc.selectFastRetransmissionChunks(
+		&budget,
+		&consumed,
+		map[*Stream]int{},
+	)
+
+	require.Empty(t, chunks)
+	assert.True(t, abandonedAny)
+	assert.True(t, abandoned.abandoned(), "the burst budget must not delay a later abandonment")
+	assert.Zero(t, abandoned.missIndicator)
+}
+
+func TestSelectDataChunksToRetransmit_DoesNotAllocateMessageIndex(t *testing.T) {
+	t.Run("without candidates", func(t *testing.T) {
+		assoc := newRackTestAssoc(t)
+		assoc.useForwardTSN = true
+		stream := assoc.createStream(1, false)
+		stream.setReliabilityParams(false, ReliabilityTypeRexmit, 0)
+		for i := range uint32(850) {
+			assoc.inflightQueue.pushNoCheck(mkChunk(100+i, time.Now()))
+		}
+
+		var chunks []*chunkPayloadData
+		allocations := testing.AllocsPerRun(100, func() {
+			chunks, _ = assoc.selectDataChunksToRetransmit(nil, nil, nil)
+		})
+
+		assert.Empty(t, chunks)
+		assert.Zero(t, allocations, "idle selection must not allocate an in-flight message index")
+	})
+
+	t.Run("with reliable candidates", func(t *testing.T) {
+		assoc := newRackTestAssoc(t)
+		assoc.useForwardTSN = true
+		assoc.setCWND(1_000_000)
+		assoc.setRWND(1_000_000)
+		for i := range uint32(850) {
+			chunkPayload := mkChunk(100+i, time.Now())
+			chunkPayload.retransmit = true
+			assoc.inflightQueue.pushNoCheck(chunkPayload)
+		}
+
+		var chunks []*chunkPayloadData
+		allocations := testing.AllocsPerRun(100, func() {
+			chunks, _ = assoc.selectDataChunksToRetransmit(nil, nil, nil)
+		})
+
+		assert.Len(t, chunks, 850)
+		assert.Less(t, allocations, 15.0, "reliable retransmission must not allocate a message index")
+	})
+
+	t.Run("with Rexmit candidates", func(t *testing.T) {
+		assoc := newRackTestAssoc(t)
+		assoc.useForwardTSN = true
+		stream := assoc.createStream(1, false)
+		stream.setReliabilityParams(false, ReliabilityTypeRexmit, 10)
+		assoc.setCWND(1_000_000)
+		assoc.setRWND(1_000_000)
+		for i := range uint32(850) {
+			chunkPayload := mkChunk(100+i, time.Now())
+			chunkPayload.retransmit = true
+			assoc.inflightQueue.pushNoCheck(chunkPayload)
+		}
+
+		var chunks []*chunkPayloadData
+		allocations := testing.AllocsPerRun(100, func() {
+			chunks, _ = assoc.selectDataChunksToRetransmit(nil, nil, nil)
+		})
+
+		assert.Len(t, chunks, 850)
+		assert.Less(t, allocations, 15.0, "Rexmit pre-pass must not allocate a message index")
+	})
+}
+
+func TestSelectDataChunksToRetransmit_ClearsTimedAbandonedSibling(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	timedStream := assoc.createStream(1, false)
+	timedStream.setReliabilityParams(false, ReliabilityTypeTimed, 0)
+
+	head := mkChunk(100, time.Now())
+	head.endingFragment = false
+	sibling := &chunkPayloadData{
+		tsn:                    101,
+		streamIdentifier:       head.streamIdentifier,
+		streamSequenceNumber:   head.streamSequenceNumber,
+		beginningFragment:      false,
+		endingFragment:         true,
+		fragmentSequenceNumber: 1,
+		userData:               []byte("ending fragment"),
+		nSent:                  1,
+		head:                   head,
+	}
+	sibling.setAllInflight()
+	assoc.inflightQueue.pushNoCheck(head)
+	assoc.inflightQueue.pushNoCheck(sibling)
+	assoc.inflightQueue.markToRetransmit(sibling)
+	assoc.abandonIfLifetimeExpired(head, reliabilityPolicy{
+		reliabilityType:  ReliabilityTypeTimed,
+		reliabilityValue: 0,
+	})
+	require.True(t, sibling.abandoned())
+	require.True(t, assoc.inflightQueue.hasChunksToRetransmit())
+
+	chunks, abandonedAny := assoc.selectDataChunksToRetransmit(nil, nil, nil)
+
+	assert.Empty(t, chunks)
+	assert.False(t, abandonedAny, "Timed abandonment must not be reported as a Rexmit abandonment")
+	assert.False(t, sibling.retransmit, "an abandoned sibling must not remain scheduled")
+	assert.False(t, assoc.inflightQueue.hasChunksToRetransmit())
+
+	chunks, abandonedAny = assoc.selectDataChunksToRetransmit(nil, nil, nil)
+	assert.Empty(t, chunks)
+	assert.False(t, abandonedAny)
+}
+
+func TestAssociationRexmitStreamCount(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	stream := assoc.createStream(1, false)
+	assert.Zero(t, assoc.rexmitStreamCount.Load())
+	assert.Zero(t, assoc.zeroRexmitStreamCount.Load())
+
+	stream.SetReliabilityParams(false, ReliabilityTypeRexmit, 1)
+	assert.Equal(t, int64(1), assoc.rexmitStreamCount.Load())
+	assert.Zero(t, assoc.zeroRexmitStreamCount.Load())
+	stream.SetReliabilityParams(true, ReliabilityTypeRexmit, 2)
+	assert.Equal(t, int64(1), assoc.rexmitStreamCount.Load())
+	assert.Zero(t, assoc.zeroRexmitStreamCount.Load())
+	stream.SetReliabilityParams(false, ReliabilityTypeRexmit, 0)
+	assert.Equal(t, int64(1), assoc.rexmitStreamCount.Load())
+	assert.Equal(t, int64(1), assoc.zeroRexmitStreamCount.Load())
+	stream.SetReliabilityParams(true, ReliabilityTypeRexmit, 0)
+	assert.Equal(t, int64(1), assoc.rexmitStreamCount.Load())
+	assert.Equal(t, int64(1), assoc.zeroRexmitStreamCount.Load())
+
+	stream.SetReliabilityParams(false, ReliabilityTypeTimed, 10)
+	assert.Zero(t, assoc.rexmitStreamCount.Load())
+	assert.Zero(t, assoc.zeroRexmitStreamCount.Load())
+	stream.SetReliabilityParams(false, ReliabilityTypeRexmit, 0)
+	assert.Equal(t, int64(1), assoc.rexmitStreamCount.Load())
+	assert.Equal(t, int64(1), assoc.zeroRexmitStreamCount.Load())
+
+	assoc.lock.Lock()
+	assoc.unregisterStream(stream, nil)
+	assoc.lock.Unlock()
+	assert.Zero(t, assoc.rexmitStreamCount.Load())
+	assert.Zero(t, assoc.zeroRexmitStreamCount.Load())
+}
+
+func TestSenderReliabilityPolicy_MissingStreamDoesNotAllocate(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	assoc.useForwardTSN = true
+	chunks := make([]*chunkPayloadData, 850)
+	for i := range chunks {
+		chunks[i] = mkChunk(uint32(100+i), time.Now()) //nolint:gosec // G115
+	}
+
+	allocations := testing.AllocsPerRun(100, func() {
+		for _, chunkPayload := range chunks {
+			assoc.senderReliabilityPolicy(chunkPayload)
+		}
+	})
+
+	assert.Zero(t, allocations, "orphaned in-flight chunks must not allocate while checking reliability")
+}
+
+// A fully in-flight message can be abandoned even at the zero window probe slot:
+// the FORWARD TSN covering it is sent regardless of the window and elicits the
+// SACK, so a limit of 0 still transmits the chunk exactly once.
+func TestPRSCTP_ZeroWindowProbe_FullyInflightMessageIsAbandoned(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+
+	assoc.useForwardTSN = true
+	stream := assoc.createStream(1, false)
+	stream.setReliabilityParams(false, ReliabilityTypeRexmit, 0)
+
+	assoc.setCWND(1_000_000)
+	assoc.setRWND(0)
+
+	chunk := mkChunk(100, time.Now())
+	chunkBytes := len(chunk.userData)
+	chunk.setAllInflight()
+	chunk.retransmit = true
+	assoc.inflightQueue.pushNoCheck(chunk)
+
+	budget := assoc.tlrCurrentBurstBudgetScaledLocked()
+	consumed := false
+	bufferReleases := map[*Stream]int{}
+	pkts := assoc.getDataPacketsToRetransmit(&budget, &consumed, bufferReleases)
+
+	assert.Empty(t, pkts, "abandoned chunk must not be probed")
+	assert.True(t, chunk.abandoned())
+	assert.Equal(t, uint32(1), chunk.nSent, "chunk is transmitted exactly once")
+	assert.True(t, assoc.willSendForwardTSN, "FORWARD TSN replaces the probe")
+	assert.Equal(t, chunkBytes, bufferReleases[stream])
 }
 
 // This test ensures that verification tag is set to 0 for all INIT packets.
@@ -2812,6 +4007,10 @@ func createTestAssociationWithOptions(t *testing.T, cfg Config, opts ...Associat
 
 	a, err := createServerAssociation(serverOpts...)
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		a.closeBufferedAmountLowCallbacks()
+		a.bufferedAmountLowCallbacks.wait()
+	})
 
 	return a
 }
@@ -2906,6 +4105,73 @@ func TestCreateForwardTSN(t *testing.T) {
 		}
 		assert.True(t, si1OK, "si=1 should be present")
 		assert.True(t, si2OK, "si=2 should be present")
+	})
+
+	t.Run("omit unordered streams", func(t *testing.T) {
+		assoc := createTestAssociation(t, Config{
+			NetConn:       &dumbConn{},
+			LoggerFactory: loggerFactory,
+		})
+
+		assoc.cumulativeTSNAckPoint = 9
+		assoc.advancedPeerTSNAckPoint = 10
+		assoc.inflightQueue.pushNoCheck(&chunkPayloadData{
+			unordered:            true,
+			beginningFragment:    true,
+			endingFragment:       true,
+			tsn:                  10,
+			streamIdentifier:     1,
+			streamSequenceNumber: 42,
+			_abandoned:           true,
+			_allInflight:         true,
+		})
+
+		forwardTSN := assoc.createForwardTSN()
+
+		assert.Equal(t, uint32(10), forwardTSN.newCumulativeTSN)
+		assert.Empty(t, forwardTSN.streams, "unordered DATA has no valid stream sequence number")
+
+		raw, err := forwardTSN.marshal()
+		require.NoError(t, err)
+		assert.Len(t, raw, 8, "a FORWARD TSN without ordered streams only contains its fixed fields")
+
+		decoded := &chunkForwardTSN{}
+		require.NoError(t, decoded.unmarshal(raw))
+		assert.Equal(t, forwardTSN.newCumulativeTSN, decoded.newCumulativeTSN)
+		assert.Empty(t, decoded.streams)
+	})
+
+	t.Run("omit unordered DATA sharing an ordered stream identifier", func(t *testing.T) {
+		assoc := createTestAssociation(t, Config{
+			NetConn:       &dumbConn{},
+			LoggerFactory: loggerFactory,
+		})
+
+		assoc.cumulativeTSNAckPoint = 9
+		assoc.advancedPeerTSNAckPoint = 11
+		assoc.inflightQueue.pushNoCheck(&chunkPayloadData{
+			unordered:            true,
+			beginningFragment:    true,
+			endingFragment:       true,
+			tsn:                  10,
+			streamIdentifier:     1,
+			streamSequenceNumber: 42,
+			_abandoned:           true,
+			_allInflight:         true,
+		})
+		assoc.inflightQueue.pushNoCheck(&chunkPayloadData{
+			beginningFragment:    true,
+			endingFragment:       true,
+			tsn:                  11,
+			streamIdentifier:     1,
+			streamSequenceNumber: 3,
+			_abandoned:           true,
+			_allInflight:         true,
+		})
+
+		forwardTSN := assoc.createForwardTSN()
+
+		require.Equal(t, []chunkForwardTSNStream{{identifier: 1, sequence: 3}}, forwardTSN.streams)
 	})
 }
 
@@ -4430,6 +5696,9 @@ func TestAssocResetResetsInterleavingCounters(t *testing.T) {
 		}
 		stream := assoc.createStream(si, false)
 		require.NotNil(t, stream)
+		stream.SetReliabilityParams(false, ReliabilityTypeRexmit, 0)
+		assert.Equal(t, int64(1), assoc.rexmitStreamCount.Load())
+		assert.Equal(t, int64(1), assoc.zeroRexmitStreamCount.Load())
 
 		stream.reassemblyQueue.nextSSN = 7
 		stream.reassemblyQueue.nextMID = 11
@@ -4449,6 +5718,8 @@ func TestAssocResetResetsInterleavingCounters(t *testing.T) {
 		assoc.lock.Unlock()
 		require.NotNil(t, resp)
 		require.NotContains(t, assoc.streams, si, "inbound reset should remove the visible stream")
+		assert.Zero(t, assoc.rexmitStreamCount.Load(), "inbound reset must unregister the Rexmit stream")
+		assert.Zero(t, assoc.zeroRexmitStreamCount.Load(), "inbound reset must unregister the zero-Rexmit stream")
 
 		stream.lock.RLock()
 		assert.Equal(t, io.EOF, stream.readErr, "inbound reset should close reads on the old stream")
@@ -6271,6 +7542,91 @@ func TestAssociation_BlockWrite(t *testing.T) {
 	}
 }
 
+func TestAssociation_BlockWriteZeroWindowProbeUnblocksWriter(t *testing.T) {
+	assoc := createTestAssociation(t, Config{BlockWrite: true})
+	assoc.setState(established)
+	assoc.setRWND(0)
+
+	stream := assoc.createStream(1, false)
+	require.NotNil(t, stream)
+	_, err := stream.WriteSCTP([]byte("probe"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+
+	type writeResult struct {
+		n   int
+		err error
+	}
+	writeDone := make(chan writeResult, 1)
+	go func() {
+		n, writeErr := stream.WriteSCTP([]byte("next"), PayloadTypeWebRTCBinary)
+		writeDone <- writeResult{n: n, err: writeErr}
+	}()
+	select {
+	case result := <-writeDone:
+		require.FailNow(t, "second write did not block", "n=%d err=%v", result.n, result.err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	assoc.lock.Lock()
+	chunks, _ := assoc.popPendingDataChunksToSend(nil, nil)
+	assoc.lock.Unlock()
+	require.Len(t, chunks, 1, "zero-window probe was not selected")
+
+	select {
+	case result := <-writeDone:
+		require.NoError(t, result.err)
+		assert.Equal(t, len("next"), result.n)
+	case <-time.After(time.Second):
+		require.FailNow(t, "zero-window probe did not unblock the next write")
+	}
+}
+
+func TestAssociation_BlockWriteResetMarkerDrainUnblocksWriter(t *testing.T) {
+	assoc := createTestAssociation(t, Config{BlockWrite: true})
+	assoc.setState(established)
+
+	stream := assoc.createStream(1, false)
+	require.NotNil(t, stream)
+	require.NoError(t, stream.SetWriteDeadline(time.Now().Add(time.Second)))
+
+	assoc.pendingQueue.push(&chunkPayloadData{
+		streamIdentifier:  stream.streamIdentifier,
+		beginningFragment: true,
+		endingFragment:    true,
+	})
+	assoc.writePending = true
+
+	type writeResult struct {
+		n   int
+		err error
+	}
+	writeDone := make(chan writeResult, 1)
+	go func() {
+		n, writeErr := stream.WriteSCTP([]byte("next"), PayloadTypeWebRTCBinary)
+		writeDone <- writeResult{n: n, err: writeErr}
+	}()
+
+	select {
+	case result := <-writeDone:
+		require.FailNow(t, "write did not block", "n=%d err=%v", result.n, result.err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	assoc.lock.Lock()
+	chunks, streamsToReset := assoc.popPendingDataChunksToSend(nil, nil)
+	assoc.lock.Unlock()
+
+	assert.Empty(t, chunks)
+	assert.Equal(t, []uint16{stream.streamIdentifier}, streamsToReset)
+	select {
+	case result := <-writeDone:
+		require.NoError(t, result.err)
+		assert.Equal(t, len("next"), result.n)
+	case <-time.After(time.Second):
+		require.FailNow(t, "reset marker drain did not unblock the next write")
+	}
+}
+
 func TestAssociation_BlockWriteUnblocksOnClose(t *testing.T) {
 	checkGoroutineLeaks(t)
 
@@ -6388,6 +7744,55 @@ func mkChunk(tsn uint32, since time.Time) *chunkPayloadData {
 		tsn:                  tsn,
 		since:                since,
 		nSent:                1, // original transmission
+	}
+}
+
+func TestRACK_AckedChunkUpdatesDeliveryMeasurementsAndCongestionAccounting(t *testing.T) {
+	acknowledgements := map[string]chunkSelectiveAck{
+		"cumulative ack": {cumulativeTSNAck: 100},
+		"gap ack": {
+			cumulativeTSNAck: 99,
+			gapAckBlocks:     []gapAckBlock{{start: 1, end: 1}},
+		},
+	}
+
+	for acknowledgementName, sack := range acknowledgements {
+		t.Run(acknowledgementName, func(t *testing.T) {
+			for _, test := range []struct {
+				name               string
+				abandoned          bool
+				expectedAckedBytes int
+			}{
+				{name: "delivered", expectedAckedBytes: 1},
+				{name: "abandoned", abandoned: true, expectedAckedBytes: 0},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					assoc := newRackTestAssoc(t)
+					assoc.minTSN2MeasureRTT = 100
+
+					sentAt := time.Now().Add(-10 * time.Millisecond)
+					chunkPayload := mkChunk(100, sentAt)
+					if test.abandoned {
+						chunkPayload.setAllInflight()
+						chunkPayload.markAbandoned()
+					}
+					assoc.inflightQueue.pushNoCheck(chunkPayload)
+					if test.abandoned {
+						assoc.inflightQueue.markAsAbandoned(chunkPayload)
+					}
+
+					_, ackedBytes, _, deliveredAt, deliveredTSN, deliveredFound, err := assoc.processSelectiveAck(
+						&sack,
+					)
+					require.NoError(t, err)
+					assert.Equal(t, test.expectedAckedBytes, ackedBytes)
+					assert.True(t, deliveredFound)
+					assert.Equal(t, sentAt, deliveredAt)
+					assert.Equal(t, chunkPayload.tsn, deliveredTSN)
+					assert.Equal(t, assoc.myNextTSN, assoc.minTSN2MeasureRTT, "RTT sample should be consumed")
+				})
+			}
+		})
 	}
 }
 
@@ -6561,6 +7966,54 @@ func TestRACK_PTO_ProbesLatestOutstanding_WhenNoPending(t *testing.T) {
 	assert.True(t, got1.retransmit, "latest outstanding should be probed by PTO")
 }
 
+func leaveDiscardedWFQChunkPending(t *testing.T, assoc *Association) {
+	t.Helper()
+
+	assoc.pendingQueue = newPendingQueue(func() InterleavingStreamScheduler {
+		return newWeightedFairQueueingPendingQueuePolicy(nil)
+	})
+	require.NoError(t, assoc.pendingQueue.setInterleaving(true))
+
+	first := mkChunk(0, time.Time{})
+	first.userData = []byte("a")
+	discarded := mkChunk(0, time.Time{})
+	discarded.streamIdentifier = 2
+	discarded.userData = []byte("discarded")
+	assoc.pendingQueue.push(first)
+	assoc.pendingQueue.push(discarded)
+	assoc.pendingQueue.discardMessage(discarded)
+
+	require.Same(t, first, assoc.pendingQueue.peek())
+	require.NoError(t, assoc.pendingQueue.pop(first))
+	require.Equal(t, 1, assoc.pendingQueue.size(), "discarded scheduler entry must remain for lazy removal")
+	require.Zero(t, assoc.pendingQueue.activeSize(), "no transmissible DATA should remain")
+}
+
+func TestRACK_DiscardedPendingChunkDoesNotGrowCWND(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	leaveDiscardedWFQChunkPending(t, assoc)
+
+	initialCWND := assoc.CWND()
+	assoc.ssthresh = initialCWND
+	assoc.lock.Lock()
+	assoc.onCumulativeTSNAckPointAdvanced(100)
+	assoc.lock.Unlock()
+
+	assert.Equal(t, initialCWND, assoc.CWND(), "discarded DATA must not make the congestion window appear utilized")
+}
+
+func TestRACK_PTO_ProbesWhenOnlyDiscardedPendingChunkRemains(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	leaveDiscardedWFQChunkPending(t, assoc)
+
+	outstanding := mkChunk(100, time.Now())
+	assoc.inflightQueue.pushNoCheck(outstanding)
+
+	assoc.onPTOTimer()
+
+	assert.True(t, outstanding.retransmit, "discarded pending DATA must not suppress a PTO probe")
+}
+
 func TestRACK_PTO_DoesNotProbe_WhenPendingExists(t *testing.T) {
 	assoc := newRackTestAssoc(t)
 
@@ -6595,7 +8048,7 @@ func TestFastRecoveryExitOnAckedExitPoint(t *testing.T) {
 	assoc.fastRecoverExitPoint = 101
 
 	assoc.lock.Lock()
-	_, _, _, _, _, err := assoc.processSelectiveAck(&chunkSelectiveAck{ //nolint:dogsled
+	_, _, _, _, _, _, err := assoc.processSelectiveAck(&chunkSelectiveAck{ //nolint:dogsled
 		cumulativeTSNAck: 101,
 	})
 	exited := !assoc.inFastRecovery
@@ -6622,7 +8075,7 @@ func TestProcessSelectiveAck_GapBlockUint16Max(t *testing.T) {
 	assoc.inflightQueue.pushNoCheck(mkChunk(tsnInGap, time.Now()))
 
 	assoc.lock.Lock()
-	_, _, _, _, _, err := assoc.processSelectiveAck(&chunkSelectiveAck{ //nolint:dogsled
+	_, _, _, _, _, _, err := assoc.processSelectiveAck(&chunkSelectiveAck{ //nolint:dogsled
 		cumulativeTSNAck: assoc.cumulativeTSNAckPoint,
 		gapAckBlocks:     []gapAckBlock{{start: 65535, end: 65535}},
 	})
@@ -6700,7 +8153,7 @@ func TestProcessSelectiveAck_ValidationDoesNotMutateInflightQueue(t *testing.T) 
 			}
 
 			assoc.lock.Lock()
-			_, _, _, _, _, err := assoc.processSelectiveAck(&test.sack) //nolint:dogsled
+			_, _, _, _, _, _, err := assoc.processSelectiveAck(&test.sack) //nolint:dogsled
 			assoc.lock.Unlock()
 
 			if test.expectedErr == nil {
@@ -6776,7 +8229,7 @@ func TestProcessSelectiveAck_CumulativeTSNWrap(t *testing.T) {
 	}
 
 	assoc.lock.Lock()
-	_, _, _, _, _, err := assoc.processSelectiveAck(&chunkSelectiveAck{ //nolint:dogsled
+	_, _, _, _, _, _, err := assoc.processSelectiveAck(&chunkSelectiveAck{ //nolint:dogsled
 		cumulativeTSNAck: 1,
 	})
 	assoc.lock.Unlock()
@@ -7105,6 +8558,145 @@ func TestTLR_PopPendingDataChunksToSend_RespectsBurstBudget_FirstRTT_OnePacketPe
 	assert.Equal(t, int64(0), budget)
 }
 
+type failingPopStreamScheduler struct {
+	chunk    StreamSchedulerChunk
+	popCalls int
+}
+
+func (s *failingPopStreamScheduler) Reset() {
+	s.chunk = nil
+}
+
+func (s *failingPopStreamScheduler) Push(chunk StreamSchedulerChunk) {
+	s.chunk = chunk
+}
+
+func (s *failingPopStreamScheduler) Peek() StreamSchedulerChunk {
+	return s.chunk
+}
+
+func (s *failingPopStreamScheduler) Pop(StreamSchedulerChunk) error {
+	s.popCalls++
+
+	return ErrUnexpectedQState
+}
+
+func TestPopPendingDataChunksToSend_DoesNotSendAfterDataPopFailure(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	scheduler := &failingPopStreamScheduler{}
+	assoc.pendingQueue = newPendingQueue(func() InterleavingStreamScheduler {
+		return scheduler
+	})
+	require.NoError(t, assoc.pendingQueue.setInterleaving(true))
+	assoc.setCWND(assoc.MTU())
+	assoc.setRWND(assoc.MTU())
+	assoc.tlrActive = true
+
+	pending := mkChunk(0, time.Time{})
+	pending.tsn = 0
+	pending.nSent = 0
+	assoc.pendingQueue.push(pending)
+	nextTSN := assoc.myNextTSN
+	initialRWND := assoc.RWND()
+	budget := int64(assoc.MTU()) * tlrUnitsPerMTU
+	initialBudget := budget
+	consumed := false
+
+	chunks, streamsToReset := assoc.popPendingDataChunksToSend(&budget, &consumed)
+
+	assert.Empty(t, chunks)
+	assert.Empty(t, streamsToReset)
+	assert.Equal(t, 1, assoc.pendingQueue.size(), "failed pop must leave the pending chunk in place")
+	assert.Zero(t, assoc.inflightQueue.size(), "failed pop must not send DATA")
+	assert.Equal(t, nextTSN, assoc.myNextTSN, "failed pop must not consume a TSN")
+	assert.Equal(t, initialRWND, assoc.RWND(), "failed pop must not consume receiver window")
+	assert.Zero(t, pending.nSent)
+	assert.Equal(t, 1, scheduler.popCalls, "a failed pop must suppress a zero-window probe retry")
+	assert.Equal(t, initialBudget, budget, "failed pop must restore burst budget")
+	assert.False(t, consumed, "failed pop must restore burst consumption state")
+}
+
+func TestPopPendingDataChunksToSend_RestoresBudgetAfterProbePopFailure(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	scheduler := &failingPopStreamScheduler{}
+	assoc.pendingQueue = newPendingQueue(func() InterleavingStreamScheduler {
+		return scheduler
+	})
+	require.NoError(t, assoc.pendingQueue.setInterleaving(true))
+	assoc.setCWND(assoc.MTU())
+	assoc.setRWND(0)
+	assoc.tlrActive = true
+
+	pending := mkChunk(0, time.Time{})
+	pending.tsn = 0
+	pending.nSent = 0
+	assoc.pendingQueue.push(pending)
+	budget := int64(assoc.MTU()) * tlrUnitsPerMTU
+	initialBudget := budget
+	consumed := false
+
+	chunks, streamsToReset := assoc.popPendingDataChunksToSend(&budget, &consumed)
+
+	assert.Empty(t, chunks)
+	assert.Empty(t, streamsToReset)
+	assert.Equal(t, 1, assoc.pendingQueue.size(), "failed probe pop must leave the chunk pending")
+	assert.Zero(t, assoc.inflightQueue.size())
+	assert.Equal(t, 1, scheduler.popCalls)
+	assert.Equal(t, initialBudget, budget, "failed probe pop must restore burst budget")
+	assert.False(t, consumed, "failed probe pop must restore burst consumption state")
+}
+
+func TestPopPendingDataChunksToSend_DoesNotProbeAfterDiscardPopFailure(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	scheduler := &failingPopStreamScheduler{}
+	assoc.pendingQueue = newPendingQueue(func() InterleavingStreamScheduler {
+		return scheduler
+	})
+	require.NoError(t, assoc.pendingQueue.setInterleaving(true))
+	assoc.setCWND(assoc.MTU())
+	assoc.setRWND(0)
+
+	discarded := mkChunk(0, time.Time{})
+	discarded.tsn = 0
+	discarded.nSent = 0
+	assoc.pendingQueue.push(discarded)
+	assoc.pendingQueue.discardMessage(discarded)
+	nextTSN := assoc.myNextTSN
+
+	chunks, streamsToReset := assoc.popPendingDataChunksToSend(nil, nil)
+
+	assert.Empty(t, chunks)
+	assert.Empty(t, streamsToReset)
+	assert.Equal(t, 1, assoc.pendingQueue.size(), "failed pop must leave the pending chunk in place")
+	assert.Zero(t, assoc.pendingQueue.activeSize(), "discarded chunk must not count as active DATA")
+	assert.Zero(t, assoc.inflightQueue.size(), "discarded chunk must not be sent as a probe")
+	assert.Equal(t, nextTSN, assoc.myNextTSN, "discarded chunk must not receive a TSN")
+	assert.Zero(t, discarded.nSent)
+	assert.Equal(t, 1, scheduler.popCalls, "a failed discard pop must suppress a zero-window probe retry")
+}
+
+func TestPopPendingDataChunksToSend_DoesNotResetAfterMarkerPopFailure(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	scheduler := &failingPopStreamScheduler{}
+	assoc.pendingQueue = newPendingQueue(func() InterleavingStreamScheduler {
+		return scheduler
+	})
+	require.NoError(t, assoc.pendingQueue.setInterleaving(true))
+
+	resetMarker := &chunkPayloadData{
+		streamIdentifier:  1,
+		beginningFragment: true,
+		endingFragment:    true,
+	}
+	assoc.pendingQueue.push(resetMarker)
+
+	chunks, streamsToReset := assoc.popPendingDataChunksToSend(nil, nil)
+
+	assert.Empty(t, chunks)
+	assert.Empty(t, streamsToReset, "failed pop must not initiate a stream reset")
+	assert.Equal(t, 1, assoc.pendingQueue.size())
+}
+
 func TestTLR_GetDataPacketsToRetransmit_RespectsBurstBudget_LaterRTT(t *testing.T) {
 	assoc, peer := newTLRAssociationForTest(t)
 	defer shutdownTLRAssociationForTest(assoc, peer)
@@ -7126,7 +8718,7 @@ func TestTLR_GetDataPacketsToRetransmit_RespectsBurstBudget_LaterRTT(t *testing.
 	budget := assoc.tlrCurrentBurstBudgetScaledLocked()
 	consumed := false
 
-	pkts := assoc.getDataPacketsToRetransmit(&budget, &consumed)
+	pkts := assoc.getDataPacketsToRetransmit(&budget, &consumed, map[*Stream]int{})
 
 	// Later RTT burst is 2 MTU; each retransmit is a full MTU packet => 2 packets.
 	assert.Equal(t, 2, len(pkts))
@@ -7211,7 +8803,7 @@ func TestGetDataPacketsToRetransmit_UsesIDataChunkSizeForBudget(t *testing.T) {
 	budget := int64(int(commonHeaderSize)+firstBytes+oldSecondBytes) * tlrUnitsPerMTU
 	consumed := false
 
-	pkts := assoc.getDataPacketsToRetransmit(&budget, &consumed)
+	pkts := assoc.getDataPacketsToRetransmit(&budget, &consumed, map[*Stream]int{})
 
 	require.Len(t, pkts, 1)
 	require.Len(t, pkts[0].chunks, 1)
@@ -7244,11 +8836,91 @@ func TestGatherOutboundFastRetransmissionPackets_UsesFullDataChunkSizeForBudget(
 	budget := int64(int(commonHeaderSize)+oldChunkBytes) * tlrUnitsPerMTU
 	consumed := true
 
-	rawPackets := assoc.gatherOutboundFastRetransmissionPackets(nil, &budget, &consumed)
+	rawPackets := assoc.gatherOutboundFastRetransmissionPackets(
+		nil,
+		&budget,
+		&consumed,
+		map[*Stream]int{},
+	)
 
 	assert.Empty(t, rawPackets)
 	assert.Equal(t, uint32(1), chunkPayload.nSent)
 	assert.Equal(t, uint64(0), assoc.stats.getNumFastRetrans())
+}
+
+func TestGatherOutbound_RetransmitsBeforeNewData(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	assoc.setCWND(1_000_000)
+	assoc.setRWND(1_000_000)
+	assoc.myNextTSN = 101
+
+	retransmit := mkChunk(100, time.Now())
+	retransmit.missIndicator = 3
+	retransmit.setAllInflight()
+	assoc.inflightQueue.pushNoCheck(retransmit)
+	assoc.willRetransmitFast = true
+
+	pending := mkChunk(0, time.Time{})
+	pending.nSent = 0
+	assoc.pendingQueue.push(pending)
+
+	rawPackets, ok := assoc.gatherOutbound()
+	require.True(t, ok)
+	require.Len(t, rawPackets, 2)
+
+	dataTSNs := make([]uint32, 0, len(rawPackets))
+	for _, rawPacket := range rawPackets {
+		packetData := packet{}
+		require.NoError(t, packetData.unmarshal(true, rawPacket))
+		for _, outboundChunk := range packetData.chunks {
+			if data, isData := outboundChunk.(*chunkPayloadData); isData {
+				dataTSNs = append(dataTSNs, data.tsn)
+			}
+		}
+	}
+
+	assert.Equal(t, []uint32{retransmit.tsn, pending.tsn}, dataTSNs)
+}
+
+func TestGatherOutboundFastRetransmissionPackets_AbandonsBeforeExceedingLimit(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+
+	assoc.useForwardTSN = true
+	assoc.cumulativeTSNAckPoint = 99
+	assoc.willRetransmitFast = true
+	stream := assoc.createStream(1, false)
+	stream.setReliabilityParams(false, ReliabilityTypeRexmit, 0)
+
+	chunkPayload := &chunkPayloadData{
+		tsn:               100,
+		streamIdentifier:  stream.streamIdentifier,
+		beginningFragment: true,
+		endingFragment:    true,
+		userData:          []byte{0x01},
+		nSent:             1,
+		missIndicator:     3,
+	}
+	chunkPayload.setAllInflight()
+	assoc.inflightQueue.pushNoCheck(chunkPayload)
+
+	budget := assoc.tlrCurrentBurstBudgetScaledLocked()
+	consumed := false
+	bufferReleases := map[*Stream]int{}
+	rawPackets := assoc.gatherOutboundFastRetransmissionPackets(nil, &budget, &consumed, bufferReleases)
+
+	assert.Empty(t, rawPackets, "no DATA retransmission may exceed the limit")
+	assert.True(t, chunkPayload.abandoned())
+	assert.False(t, chunkPayload.retransmit)
+	assert.Equal(t, uint32(1), chunkPayload.nSent, "the original transmission is the only transmission")
+	assert.Zero(t, assoc.inflightQueue.getNumBytes(), "abandoned DATA is no longer outstanding")
+	assert.Empty(t, chunkPayload.userData, "abandoned payload should be released immediately")
+	assert.Equal(t, 1, bufferReleases[stream])
+	assert.Zero(t, assoc.stats.getNumFastRetrans(), "abandonment is not a fast retransmission")
+	assert.True(t, assoc.willSendForwardTSN, "FORWARD TSN should be scheduled in the same write pass")
+	assert.Equal(t, uint32(100), assoc.advancedPeerTSNAckPoint)
 }
 
 type dummyAddr struct{}

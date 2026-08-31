@@ -374,6 +374,7 @@ func (q *weightedFairQueueingPendingQueuePolicy) Pop(chunkPayload StreamSchedule
 type pendingQueue struct {
 	nBytes             int
 	nChunks            int
+	nDiscardedChunks   int
 	interleaving       bool
 	newStreamScheduler InterleavingStreamSchedulerFactory
 	policy             pendingQueuePolicy
@@ -433,6 +434,15 @@ func (q *pendingQueue) setInterleaving(enabled bool) error {
 
 func (q *pendingQueue) push(chunk *chunkPayloadData) {
 	q.policy.push(chunk)
+	head := chunk.messageHead()
+	chunk.messagePrev = head.pendingMessageLast
+	chunk.messageNext = nil
+	if head.pendingMessageLast == nil {
+		head.pendingMessageFirst = chunk
+	} else {
+		head.pendingMessageLast.messageNext = chunk
+	}
+	head.pendingMessageLast = chunk
 	q.nBytes += len(chunk.userData)
 	q.nChunks++
 }
@@ -441,25 +451,81 @@ func (q *pendingQueue) peek() *chunkPayloadData {
 	return q.policy.peek()
 }
 
+func (q *pendingQueue) removeMessageChunk(chunkPayload *chunkPayloadData) {
+	head := chunkPayload.messageHead()
+	previous := chunkPayload.messagePrev
+	next := chunkPayload.messageNext
+	if previous == nil {
+		head.pendingMessageFirst = next
+	} else {
+		previous.messageNext = next
+	}
+	if next == nil {
+		head.pendingMessageLast = previous
+	} else {
+		next.messagePrev = previous
+	}
+	chunkPayload.messagePrev = nil
+	chunkPayload.messageNext = nil
+}
+
 func (q *pendingQueue) pop(chunkPayload *chunkPayloadData) error {
 	if err := q.policy.pop(chunkPayload); err != nil {
 		return err
 	}
 
-	// guard against negative values (should never happen, but just in case).
-	q.nBytes -= len(chunkPayload.userData)
-	if q.nBytes < 0 {
-		q.nBytes = 0
+	q.removeMessageChunk(chunkPayload)
+	if !chunkPayload.discarded {
+		// Guard against negative values (should never happen, but just in case).
+		q.nBytes -= len(chunkPayload.userData)
+		if q.nBytes < 0 {
+			q.nBytes = 0
+		}
+	} else {
+		q.nDiscardedChunks--
+		chunkPayload.userData = nil
 	}
 	q.nChunks--
 
 	return nil
 }
 
+// discardMessage marks all not-yet-assigned fragments of head's message for
+// removal. The scheduler entries are popped lazily so custom schedulers do not
+// need a message-removal extension. nChunks continues to count those physical
+// entries until popPendingDataChunksToSend drains them from the scheduler.
+func (q *pendingQueue) discardMessage(head *chunkPayloadData) int {
+	var nBytesDiscarded int
+	for chunk := head.pendingMessageFirst; chunk != nil; chunk = chunk.messageNext {
+		if chunk.discarded {
+			continue
+		}
+
+		chunk.discarded = true
+		q.nDiscardedChunks++
+		nBytesDiscarded += len(chunk.userData)
+	}
+
+	q.nBytes -= nBytesDiscarded
+	if q.nBytes < 0 {
+		q.nBytes = 0
+	}
+
+	return nBytesDiscarded
+}
+
 func (q *pendingQueue) getNumBytes() int {
 	return q.nBytes
 }
 
+// size reports physical scheduler entries, including lazily discarded chunks
+// that still have to be popped before later chunks become reachable.
 func (q *pendingQueue) size() int {
 	return q.nChunks
+}
+
+// activeSize reports chunks that are still eligible for transmission. Congestion
+// control and probe decisions must not treat lazily discarded chunks as DATA.
+func (q *pendingQueue) activeSize() int {
+	return q.nChunks - q.nDiscardedChunks
 }
