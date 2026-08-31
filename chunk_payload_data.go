@@ -68,16 +68,33 @@ type chunkPayloadData struct {
 	missIndicator uint32
 
 	// Partial-reliability parameters used only by sender
-	since        time.Time
-	nSent        uint32 // number of transmission made for this chunk
-	_abandoned   bool
-	_allInflight bool // valid only with the first fragment
+	since      time.Time
+	nSent      uint32 // number of transmission made for this chunk
+	_abandoned bool
+	// _allInflight is valid only on the first fragment. It is also set when
+	// an abandoned ending placeholder is assigned a TSN, because the message
+	// then has a complete TSN range even though that placeholder is not sent.
+	_allInflight bool
 
 	// Retransmission flag set when T1-RTX timeout occurred and this
 	// chunk is still in the inflight queue
 	retransmit bool
+	discarded  bool // abandoned before a TSN was assigned
+
+	// countedAsOutstanding reports whether userData contributes to the
+	// in-flight queue's outstanding byte count.
+	countedAsOutstanding bool
 
 	head *chunkPayloadData // link to the head of the fragment
+	// The message head owns the first/last pointers. Individual fragments use
+	// messagePrev/messageNext while they belong to either queue. A chunk cannot
+	// be pending and in flight at the same time, so the links can be shared.
+	pendingMessageFirst  *chunkPayloadData
+	pendingMessageLast   *chunkPayloadData
+	inflightMessageFirst *chunkPayloadData
+	inflightMessageLast  *chunkPayloadData
+	messagePrev          *chunkPayloadData
+	messageNext          *chunkPayloadData
 
 	rackPrev   *chunkPayloadData
 	rackNext   *chunkPayloadData
@@ -275,6 +292,32 @@ func (p *chunkPayloadData) abandoned() bool {
 	}
 
 	return p._abandoned && p._allInflight
+}
+
+// allInflight reports whether the message has a TSN-bearing ending fragment.
+func (p *chunkPayloadData) allInflight() bool {
+	if p.head != nil {
+		return p.head._allInflight
+	}
+
+	return p._allInflight
+}
+
+func (p *chunkPayloadData) messageHead() *chunkPayloadData {
+	if p.head != nil {
+		return p.head
+	}
+
+	return p
+}
+
+func (p *chunkPayloadData) markAbandoned() {
+	if p.head != nil {
+		p.head._abandoned = true
+
+		return
+	}
+	p._abandoned = true
 }
 
 func (p *chunkPayloadData) setAbandoned(abandoned bool) {
