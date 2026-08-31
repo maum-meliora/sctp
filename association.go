@@ -1761,14 +1761,16 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 
 	state := a.getState()
 
+	// RFC 4960 Section 6.1 C requires outstanding DATA marked for
+	// retransmission to be sent before new DATA.
 	switch state {
 	case established:
 		budgetUnits := a.tlrCurrentBurstBudgetScaledLocked()
 		consumed := false
 
 		rawPackets = a.gatherDataPacketsToRetransmit(rawPackets, &budgetUnits, &consumed)
-		rawPackets = a.gatherOutboundDataAndReconfigPackets(rawPackets, &budgetUnits, &consumed)
 		rawPackets = a.gatherOutboundFastRetransmissionPackets(rawPackets, &budgetUnits, &consumed)
+		rawPackets = a.gatherOutboundDataAndReconfigPackets(rawPackets, &budgetUnits, &consumed)
 
 		// control traffic shouldn't be limited.
 		rawPackets = a.gatherOutboundSackPackets(rawPackets)
@@ -1778,8 +1780,8 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 		consumed := false
 
 		rawPackets = a.gatherDataPacketsToRetransmit(rawPackets, &budgetUnits, &consumed)
-		rawPackets = a.gatherOutboundDataAndReconfigPackets(rawPackets, &budgetUnits, &consumed)
 		rawPackets = a.gatherOutboundFastRetransmissionPackets(rawPackets, &budgetUnits, &consumed)
+		rawPackets = a.gatherOutboundDataAndReconfigPackets(rawPackets, &budgetUnits, &consumed)
 		a.advanceShutdownAfterDataDrain(state)
 
 		rawPackets = a.gatherOutboundSackPackets(rawPackets)

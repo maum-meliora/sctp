@@ -7561,6 +7561,40 @@ func TestGatherOutboundFastRetransmissionPackets_UsesFullDataChunkSizeForBudget(
 	assert.Equal(t, uint64(0), assoc.stats.getNumFastRetrans())
 }
 
+func TestGatherOutbound_RetransmitsBeforeNewData(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	assoc.setCWND(1_000_000)
+	assoc.setRWND(1_000_000)
+	assoc.myNextTSN = 101
+
+	retransmit := mkChunk(100, time.Now())
+	retransmit.missIndicator = 3
+	retransmit.setAllInflight()
+	assoc.inflightQueue.pushNoCheck(retransmit)
+	assoc.willRetransmitFast = true
+
+	pending := mkChunk(0, time.Time{})
+	pending.nSent = 0
+	assoc.pendingQueue.push(pending)
+
+	rawPackets, ok := assoc.gatherOutbound()
+	require.True(t, ok)
+	require.Len(t, rawPackets, 2)
+
+	dataTSNs := make([]uint32, 0, len(rawPackets))
+	for _, rawPacket := range rawPackets {
+		packetData := packet{}
+		require.NoError(t, packetData.unmarshal(true, rawPacket))
+		for _, outboundChunk := range packetData.chunks {
+			if data, isData := outboundChunk.(*chunkPayloadData); isData {
+				dataTSNs = append(dataTSNs, data.tsn)
+			}
+		}
+	}
+
+	assert.Equal(t, []uint32{retransmit.tsn, pending.tsn}, dataTSNs)
+}
+
 type dummyAddr struct{}
 
 func (dummyAddr) Network() string { return "dummy" }
